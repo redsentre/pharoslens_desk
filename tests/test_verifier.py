@@ -147,3 +147,45 @@ def test_leading_and_trailing_digit_quotes_are_safe():
 def test_non_finite_snapshot_value_does_not_match():
     assert lens_verifier.numbers_match(float("nan"), 25.0) is False
     assert lens_verifier.numbers_match(float("inf"), 25.0) is False
+
+
+def test_lakh_crore_million_billion_scaling() -> None:
+    """Scaled amounts normalize so 5 crore matches 50 million within 1%."""
+    assert 5e7 in lens_verifier.extract_numbers("Rs 5 crore")
+    assert 50e6 in lens_verifier.extract_numbers("50 million")
+    assert lens_verifier.numbers_match(5e7, 50e6) is True
+    text = "SEBI fined the broker Rs 5 crore in December 2026."
+    docs = {"d1": {"clean_text": text, "quarantined": False}}
+    ok, reason = lens_verifier.verify_claim(
+        {
+            "doc_id": "d1",
+            "exact_quote": text,
+            "claim": "SEBI fined the broker Rs 50 million in December 2026.",
+            "cited_number": 50e6,
+        },
+        docs,
+    )
+    assert ok is True, reason
+
+
+def test_scaled_amount_mismatch_rejected() -> None:
+    """A mismatched magnitude in crore must be rejected."""
+    text = "SEBI fined the broker Rs 5 crore in December 2026."
+    docs = {"d1": {"clean_text": text, "quarantined": False}}
+    ok, reason = lens_verifier.verify_claim(
+        {
+            "doc_id": "d1",
+            "exact_quote": text,
+            "claim": "SEBI fined the broker Rs 6 crore in December 2026.",
+            "cited_number": 6e7,
+        },
+        docs,
+    )
+    assert ok is False
+    assert "no match within 1%" in reason
+
+
+def test_lakh_and_billion_scaling() -> None:
+    """Lakh and billion words scale by 1e5 and 1e9."""
+    assert 200000.0 in lens_verifier.extract_numbers("Rs 2 lakh")
+    assert 1e9 in lens_verifier.extract_numbers("Rs 1 billion")

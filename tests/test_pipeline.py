@@ -319,7 +319,9 @@ def test_gemini_thinking_config_http400_fallback(monkeypatch):
         def generate_content(self, model, contents, config):
             """Raise HTTP 400 when thinking_config is present."""
             if getattr(config, "thinking_config", None) is not None:
-                raise RuntimeError("400 Bad Request: thinking_config invalid")
+                err = RuntimeError("400 Bad Request: thinking_config invalid")
+                err.code = 400
+                raise err
             return _types_module.SimpleNamespace(
                 text='{"ok": true}',
                 usage_metadata=_types_module.SimpleNamespace(

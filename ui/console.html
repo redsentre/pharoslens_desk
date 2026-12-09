@@ -1047,7 +1047,7 @@
       var response = await fetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json", "Accept": "application/json" },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(Object.assign({ freeze_snapshot: true }, payload))
       });
       var data = await response.json();
       if (!response.ok) {

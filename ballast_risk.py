@@ -155,12 +155,11 @@ def allocate(snapshot: dict[str, Any], adjustment_pp: float = 0.0) -> dict[str, 
     weights = _apply_caps(raw)
     drawdown = projected_drawdown(weights, snapshot)
 
-    cash = 0.0
     if drawdown > CAPS["max_drawdown_pct"] / 100.0:
         scale = (CAPS["max_drawdown_pct"] / 100.0) / drawdown
-        cash = round((1.0 - scale) * 100.0, 2)
         weights = {symbol: round(weight * scale, 6) for symbol, weight in weights.items()}
         drawdown = round(drawdown * scale, 4)
+    cash = round(max(0.0, 1.0 - sum(weights.values())) * 100.0, 2)
 
     equity = round(sum(weights.values()) * 100.0, 2)
     return {

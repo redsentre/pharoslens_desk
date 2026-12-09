@@ -133,10 +133,13 @@ def _temperature_enabled() -> bool:
 
 
 def _clean_desk_prose(text: str) -> str:
-    """Strip dash characters and AI filler so live prose matches desk style."""
+    """Strip dash characters, emoji and AI filler for desk style."""
     if not text:
         return ""
-    cleaned = str(text).replace("\u2014", ", ").replace("\u2013", ", ")
+    cleaned = str(text)
+    cleaned = re.sub(r"[\u2010-\u2015]", ", ", cleaned)
+    cleaned = cleaned.replace("\u2212", "-")
+    cleaned = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]", "", cleaned)
     cleaned = _AI_FILLER.sub("", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
     cleaned = re.sub(r"\s+([,.;:])", r"\1", cleaned)
@@ -460,13 +463,22 @@ def hinglish_receipt(
 
 
 def _is_http_400(exc: BaseException) -> bool:
-    """True when an exception looks like an HTTP 400 response."""
-    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-    status = getattr(exc, "status", None)
-    text = f"{type(exc).__name__} {exc}"
-    lowered = str(status).lower()
-    return code == 400 or status == 400 or "400" in text or "bad request" in lowered or "invalid_argument" in lowered
+    """True only on a structured HTTP 400 / INVALID_ARGUMENT status.
 
+    Substring checks on the message are avoided, so an error that mentions
+    "4000 tokens" is never misclassified as an HTTP 400.
+    """
+    if getattr(exc, "code", None) == 400:
+        return True
+    if getattr(exc, "status_code", None) == 400:
+        return True
+    if getattr(getattr(exc, "response", None), "status_code", None) == 400:
+        return True
+    status = getattr(exc, "status", None)
+    if status == 400 or str(status).upper() == "INVALID_ARGUMENT":
+        return True
+    name = str(getattr(exc, "error_code", "") or getattr(exc, "reason", "")).upper()
+    return name == "INVALID_ARGUMENT"
 
 def _thinking_requested() -> str:
     """The THINKING_LEVEL requested for Gemini calls (empty when unset)."""

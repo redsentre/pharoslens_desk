@@ -57,7 +57,7 @@ def test_all_extreme_momentum_accurate_cap_check() -> None:
     assert all(value <= 25.01 for value in portfolio["weights_pct"].values())
     assert all(value <= 40.01 for value in portfolio["sector_weights_pct"].values())
     equity = sum(portfolio["weights_pct"].values())
-    assert equity + portfolio["cash_pct"] <= 100.01
+    assert round(portfolio["equity_pct"] + portfolio["cash_pct"], 2) == 100.0
     assert equity > 0
 
 
@@ -103,3 +103,16 @@ def test_cap_check_not_always_true_on_breach_input() -> None:
         for value in forged.values()
     )
     assert breach is False
+
+
+def test_equity_plus_cash_always_100() -> None:
+    """equity_pct + cash_pct must equal 100.0 in every stress case."""
+    cases = [
+        _snapshot({}),
+        _snapshot({"HDFCBANK.NS": 5.0, "ICICIBANK.NS": 5.0}),
+        _snapshot({}, volatility=0.80),
+        _snapshot({"RELIANCE.NS": 10.0}, volatility=0.60),
+    ]
+    for snap in cases:
+        portfolio = ballast_risk.allocate(snap)
+        assert round(portfolio["equity_pct"] + portfolio["cash_pct"], 2) == 100.0

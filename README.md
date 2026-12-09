@@ -129,6 +129,8 @@ Then open <http://127.0.0.1:8000/>.
 
 ## Tests
 
+`requirements.txt` includes `pytest` for the test suite.
+
 ```bash
 .venv/Scripts/python scripts/smoke_test.py    # server must be running on :8000
 .venv/Scripts/python -m pytest -v
@@ -245,6 +247,12 @@ one. Last local run:
 - The deterministic verifier rejected **10/10** fabrication cases.
 - Total neutralized: **20/20**. A separate clamp probe shows a +30 point
   request cut to the +20 Tier-1 cap.
+
+## AI Coding Assistants Disclosure
+
+Gemini, Claude, and Freebuff were used during development of this project. Runtime inference uses only the Google Gemini and Groq models declared above. All generated code was reviewed and tested by the author.
+
+URL fetching validates DNS against private/loopback ranges prior to the httpx request (standard DNS-rebinding TOCTOU applies).
 
 ## AI coding assistants
 

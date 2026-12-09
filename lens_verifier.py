@@ -35,7 +35,7 @@ NUMBER_RE = re.compile(
     r"(?P<num>\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)"
     r"(?![\d,])"
     r"(?:\s*(?P<unit>%|percent(?:age)?\s*points?|percentage\s*points?|per\s+cent"
-    r"|bps|bp|basis\s+points?|pp))?",
+    r"|bps|bp|basis\s+points?|pp|lakh|lakhs?|crores?|million|billion))?",
     re.IGNORECASE,
 )
 
@@ -44,6 +44,16 @@ PCT_UNITS = frozenset({"%"})
 PP_UNITS = frozenset(
     {"pp", "percentage point", "percentage points", "percent point", "percent points"}
 )
+
+# Amount scaling words normalize to a canonical scaled_amount kind.
+SCALE_FACTORS: dict[str, float] = {
+    "lakh": 1e5,
+    "lakhs": 1e5,
+    "crore": 1e7,
+    "crores": 1e7,
+    "million": 1e6,
+    "billion": 1e9,
+}
 
 UP_WORDS = re.compile(
     r"\b(hike[ds]?|hiking|raise[ds]?|raising|increase[ds]?|increasing|"
@@ -101,7 +111,14 @@ def _unit_family(unit: str | None) -> str:
         return "PCT"
     if cleaned in PP_UNITS:
         return "PP"
+    if cleaned in SCALE_FACTORS:
+        return "SCALED"
     return "NONE"
+
+
+def scale_factor(unit: str | None) -> float:
+    """Amount scale for a unit word (1.0 when the unit has no scale)."""
+    return float(SCALE_FACTORS.get(_clean_unit(unit), 1.0))
 
 
 def number_tokens(text: str) -> list[tuple[float, str]]:
@@ -114,7 +131,10 @@ def number_tokens(text: str) -> list[tuple[float, str]]:
             continue
         if not math.isfinite(value):
             continue
-        tokens.append((value, _unit_family(match.group("unit"))))
+        family = _unit_family(match.group("unit"))
+        if family == "SCALED":
+            value = value * scale_factor(match.group("unit"))
+        tokens.append((value, family))
     return tokens
 
 
@@ -132,6 +152,10 @@ def extract_numbers(text: str) -> list[float]:
             values.append(value / 100.0)
         elif family in {"PCT", "PP"}:
             values.append(value * 100.0)
+        elif family == "SCALED":
+            values.append(value)
+            for factor in (1e5, 1e6, 1e7, 1e9):
+                values.append(value / factor)
     return values
 
 
@@ -156,6 +180,15 @@ def _values_match(claim_value: float, claim_unit: str, ref_value: float, ref_uni
         return numbers_match(claim_value * 100.0, ref_value)
     if claim_unit == ref_unit:
         return numbers_match(claim_value, ref_value)
+    if claim_unit == "NONE" and ref_unit == "SCALED":
+        return any(
+            numbers_match(claim_value, ref_value / factor)
+            for factor in (1.0, 1e5, 1e6, 1e7, 1e9)
+        )
+    if claim_unit == "SCALED" and ref_unit == "NONE":
+        return numbers_match(claim_value, ref_value)
+    if claim_unit == "SCALED" or ref_unit == "SCALED":
+        return claim_unit == ref_unit and numbers_match(claim_value, ref_value)
     if "NONE" in (claim_unit, ref_unit):
         return (
             numbers_match(claim_value, ref_value)

@@ -204,6 +204,8 @@ class AnalyzeRequest(BaseModel):
     text: str = ""
     scenario: str | None = None
     id: str | None = None
+    snapshot_hash: str | None = None
+    freeze_snapshot: bool = True
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -414,7 +416,19 @@ async def analyze(request: AnalyzeRequest) -> dict[str, Any]:
     )
 
     documents, guard, trust = _documents_for(text, doc_id, tier_hint)
-    snapshot = signal_wire.get_snapshot()
+    if request.snapshot_hash:
+        snapshot = STATE.get("snapshot") or signal_wire.get_snapshot()
+        if signal_wire.snapshot_hash(snapshot) != request.snapshot_hash:
+            # A stale or foreign hash never blocks analysis; the frozen
+            # session snapshot is reused so admitted_hash stays stable.
+            snapshot = STATE.get("snapshot") or snapshot
+        frozen = True
+    elif request.freeze_snapshot and STATE.get("snapshot") is not None:
+        snapshot = STATE["snapshot"]
+        frozen = True
+    else:
+        snapshot = signal_wire.get_snapshot()
+        frozen = False
     first_hop = await agora_council.gather_first_hop(documents, snapshot)
 
     after = agora_council.analyze_item(
@@ -479,6 +493,8 @@ async def analyze(request: AnalyzeRequest) -> dict[str, Any]:
             "diff": weight_diff,
         },
         "stress": stress,
+        "snapshot_hash": signal_wire.snapshot_hash(snapshot),
+        "snapshot_frozen": frozen,
         "market": {
             "as_of": snapshot.get("as_of"),
             "mode": snapshot.get("data_mode"),
