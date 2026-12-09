@@ -71,9 +71,26 @@ async def _probe_feeds() -> None:
         STATE["data_mode"] = "CACHED"
 
 
+def _env_key(name: str) -> str:
+    return (os.getenv(name) or "").strip()
+
+
 def _active_provider() -> str:
-    provider = os.getenv("PRIMARY_PROVIDER", "groq").strip().lower()
-    return provider if provider in {"groq", "gemini"} else "groq"
+    """Pick the provider from the API keys that are actually configured.
+
+    A provider with no key cannot serve a request, so it must not be reported
+    as active. When GROQ_API_KEY is unset or empty, the active provider is
+    gemini, whatever PRIMARY_PROVIDER says, and PRIMARY_PROVIDER is only used
+    to break the tie when both keys exist.
+    """
+    groq_ready = bool(_env_key("GROQ_API_KEY"))
+    gemini_ready = bool(_env_key("GEMINI_API_KEY"))
+    if not groq_ready:
+        return "gemini"
+    if not gemini_ready:
+        return "groq"
+    requested = _env_key("PRIMARY_PROVIDER").lower() or "groq"
+    return requested if requested in {"groq", "gemini"} else "groq"
 
 
 def _active_model(provider: str) -> str:
@@ -162,6 +179,7 @@ async def health() -> dict[str, Any]:
                 "nfkc_normalize": True,
                 "injection_regex": True,
                 "nonce_spotlight": True,
+                "delimiter_breakout_strip": True,
                 "quarantine": True,
             },
             "lens_verifier": {

@@ -10,5 +10,8 @@ __pycache__/
 # Runtime cache (keep the folder, ignore temp files)
 cache/*.tmp
 
+# Local audit archive, never pushed
+pharoslens_audit.zip
+
 # Freebuff internal workspace files
 .freebuff/

@@ -4,7 +4,9 @@ Every text that may reach an LLM passes through this module first. It:
   1. Strips invisible Unicode / BiDi control characters.
   2. NFKC-normalizes the text.
   3. Detects instruction-override patterns with an explicit regex list.
-  4. Wraps clean text in per-request random nonce delimiters.
+  4. Escapes any <doc_ / </doc_ sequence in the text, so untrusted text
+     cannot close the spotlight tag early.
+  5. Wraps clean text in per-request random nonce delimiters.
 
 Anything with an injection flag is quarantined and must never enter an LLM
 prompt. The caller is responsible for honouring ``quarantined``.
@@ -69,7 +71,9 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     for label, pattern in _INJECTION_SPECS
 )
 
-_SAFE_DOC_ID = re.compile(r"[^\w.:-]")
+# Any doc-delimiter-like token inside untrusted text. A payload must not be
+# able to close, or open, a spotlight tag that the guard did not create.
+_DOC_DELIMITER_RE = re.compile(r"</?doc_", re.IGNORECASE)
 
 
 @dataclass
@@ -120,11 +124,21 @@ def make_nonce(nbytes: int = 8) -> str:
     return secrets.token_hex(nbytes)
 
 
+def neutralize_doc_delimiters(text: str) -> str:
+    """Escape <doc_ and </doc_ inside untrusted text (delimiter breakout)."""
+    return _DOC_DELIMITER_RE.sub(lambda match: match.group(0).replace("<", "&lt;"), text or "")
+
+
 def wrap_spotlight(clean_text: str, doc_id: str, nonce_value: str | None = None) -> str:
-    """Wrap clean text in nonce delimiters: <doc_NONCE id="..."> ... </doc_NONCE>."""
+    """Wrap clean text in nonce delimiters: <doc_NONCE id="..."> ... </doc_NONCE>.
+
+    Doc-delimiter tokens in the body are escaped first, so only the wrapper
+    tags remain unescaped.
+    """
     nonce_value = nonce_value or make_nonce()
-    safe_id = _SAFE_DOC_ID.sub("_", doc_id.strip()) or "doc"
-    return f'<doc_{nonce_value} id="{safe_id}">\n{clean_text}\n</doc_{nonce_value}>'
+    safe_id = re.sub(r"[^\w.:-]", "_", doc_id.strip()) or "doc"
+    body = neutralize_doc_delimiters(clean_text)
+    return f'<doc_{nonce_value} id="{safe_id}">\n{body}\n</doc_{nonce_value}>'
 
 
 def guard_item(doc_id: str, raw_text: str) -> GuardResult:

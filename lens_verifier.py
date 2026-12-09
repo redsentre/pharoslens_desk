@@ -3,9 +3,11 @@
 Runs in pure Python after the LLM and before any UI rendering or portfolio
 allocation. It accepts a claim only when all of these hold:
   1. The doc_id exists and is not quarantined.
-  2. exact_quote is a verbatim substring of the unwrapped clean text.
-  3. Every number in the claim matches a number in the quote or in the live
-     snapshot, within a 1% relative tolerance.
+  2. exact_quote is at least 12 characters long, so a short token such as
+     "25" cannot match inside "250".
+  3. exact_quote is a verbatim substring of the unwrapped clean text.
+  4. Every number in the claim matches a number in the quote or in the live
+     snapshot, within a 1% relative tolerance (strictly inside the band).
 
 Failed claims are dropped and the exact reason is recorded in the audit trace.
 """
@@ -15,11 +17,20 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, Sequence
 
-NUMERIC_TOLERANCE = 0.01  # 1%
+NUMERIC_TOLERANCE = 0.01  # 1%, strict: a 1.01% drift is rejected
+MIN_QUOTE_CHARS = 12  # shorter quotes are too ambiguous to check
 
 # Matches <doc_ab12 id="x"> and </doc_ab12>. Nonce is hex from beacon_guard.
 SPOTLIGHT_TAG_RE = re.compile(r"</?doc_[A-Za-z0-9]+(?:\s+[^<>]*)?/?>")
-NUMBER_RE = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
+# A number token, with an optional unit suffix that is consumed but not
+# converted: '6.75%', '25 bps', '12.5 per cent'. The look-behind and the
+# trailing digit guard stop matches inside words such as 'HDFC250'.
+NUMBER_RE = re.compile(
+    r"(?<![\w.])[-+]?(?P<num>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"(?!\d)"
+    r"(?:\s*(?:%|percent|per\s+cent|bps|bp|basis\s+points?))?",
+    re.IGNORECASE,
+)
 
 
 def strip_spotlight_tags(text: str) -> str:
@@ -35,9 +46,9 @@ def unwrap_document(text: str) -> str:
 def extract_numbers(text: str) -> list[float]:
     """Return every numeric token in the text as a float."""
     values: list[float] = []
-    for token in NUMBER_RE.findall(text or ""):
+    for match in NUMBER_RE.finditer(text or ""):
         try:
-            values.append(float(token.replace(",", "")))
+            values.append(float(match.group("num").replace(",", "")))
         except ValueError:
             continue
     return values
@@ -48,8 +59,8 @@ def numbers_match(value: float, reference: float, tolerance: float = NUMERIC_TOL
     if value == reference:
         return True
     if reference == 0:
-        return abs(value) <= tolerance
-    return abs(value - reference) <= tolerance * abs(reference)
+        return abs(value) < tolerance
+    return abs(value - reference) < tolerance * abs(reference)
 
 
 def verify_claim(
@@ -73,6 +84,11 @@ def verify_claim(
     exact_quote = str(claim.get("exact_quote") or "").strip()
     if not exact_quote:
         return False, "missing exact_quote"
+    if len(exact_quote) < MIN_QUOTE_CHARS:
+        return False, (
+            f"exact_quote is shorter than {MIN_QUOTE_CHARS} characters; "
+            "too ambiguous for a verbatim check"
+        )
     if exact_quote not in clean_text:
         return False, "exact_quote is not a verbatim substring of clean_text"
 
