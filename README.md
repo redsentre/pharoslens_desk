@@ -170,7 +170,7 @@ gcloud run deploy pharoslens \
 The image listens on `0.0.0.0:${PORT:-8080}`, exposes 8080 and has a
 `HEALTHCHECK` on `/health`. The Dockerfile copies only the runtime modules,
 `ui/`, `cache/` and `requirements.txt`. Set `GEMINI_API_KEY`, `GROQ_API_KEY`,
-`PRIMARY_PROVIDER`, `GEMINI_MODEL`, `GROQ_MODEL`, `THINKING_LEVEL` and
+`PRIMARY_PROVIDER`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL`, `GROQ_MODEL`, `THINKING_LEVEL` and
 `ENABLE_TEMPERATURE` as Cloud Run environment variables. With no key the
 service still starts and answers with the deterministic council.
 
@@ -195,9 +195,10 @@ service still starts and answers with the deterministic council.
 Configured through `.env` (see `.env.example`):
 
 - Google Gemini through the `google-genai` SDK (`GEMINI_API_KEY`,
-  `GEMINI_MODEL`, default `gemini-3.8-flash`). A request for
-  `gemini-4-hydrogen` is routed to `gemini-3.8-flash` and the substitution is
-  reported.
+  `GEMINI_MODEL`, default `gemini-4-hydrogen`, with
+  `GEMINI_FALLBACK_MODEL` default `gemini-3.8-flash`). One
+  `GEMINI_API_KEY` tries `gemini-4-hydrogen` first and fails over on
+  HTTP 429, 5xx or timeout to `gemini-3.8-flash`, then to Groq.
 - Groq (`GROQ_API_KEY`, `GROQ_MODEL`, default `llama-3.3-70b-versatile`).
 - The deterministic no-LLM fallback described above. It is not a provider.
 - `PRIMARY_PROVIDER` selects the active provider; the other is the automatic

@@ -83,16 +83,33 @@ def _groq_key() -> str:
 
 
 def gemini_model() -> str:
-    """Resolve the Gemini model.
+    """Resolve the primary Gemini model (default gemini-4-hydrogen)."""
+    return _env("GEMINI_MODEL", "gemini-4-hydrogen") or "gemini-4-hydrogen"
 
-    ``gemini-4-hydrogen`` is a forward-looking request. The SDK will reject an
-    unknown model, so the router falls back to ``gemini-3.8-flash`` and reports
-    the substitution instead of failing the request.
-    """
-    requested = _env("GEMINI_MODEL", "gemini-3.8-flash") or "gemini-3.8-flash"
-    if requested == "gemini-4-hydrogen":
-        return "gemini-3.8-flash"
-    return requested
+
+def gemini_fallback_model() -> str:
+    """Resolve the Gemini fallback model (default gemini-3.8-flash)."""
+    return _env("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash") or "gemini-3.8-flash"
+
+
+def gemini_models() -> list[str]:
+    """Ordered Gemini cascade: primary first, then the fallback model."""
+    models = [gemini_model(), gemini_fallback_model()]
+    seen: list[str] = []
+    for model in models:
+        if model and model not in seen:
+            seen.append(model)
+    return seen
+
+
+_LAST_GEMINI_MODEL: str = ""
+
+
+def _model_for_provider(provider: str) -> str:
+    """Model name for a provider that answered the last JSON call."""
+    if provider == "gemini":
+        return _LAST_GEMINI_MODEL or gemini_model()
+    return groq_model()
 
 
 def groq_model() -> str:
@@ -101,10 +118,10 @@ def groq_model() -> str:
 
 
 def route() -> list[str]:
-    """Ordered provider route for this process."""
+    """Ordered route: Gemini cascade (primary, fallback), Groq, deterministic."""
     plan: list[str] = []
     if _gemini_key():
-        plan.append("gemini")
+        plan.extend(f"gemini:{model}" for model in gemini_models())
     if _groq_key():
         plan.append("groq")
     plan.append("deterministic")
@@ -456,6 +473,15 @@ def _thinking_requested() -> str:
     return _env("THINKING_LEVEL")
 
 
+def _record_temperature(accepted: bool, status: str) -> None:
+    """Record the temperature outcome in SETTINGS['accepted']."""
+    SETTINGS["accepted"]["temperature"] = {
+        "requested": _temperature_enabled(),
+        "accepted": accepted,
+        "status": status,
+    }
+
+
 def _record_thinking(level: str, accepted: bool, status: str) -> None:
     """Record the thinking_config outcome in SETTINGS['accepted']."""
     SETTINGS["accepted"]["thinking_level"] = {
@@ -465,13 +491,16 @@ def _record_thinking(level: str, accepted: bool, status: str) -> None:
     }
 
 
-def _gemini_json(prompt: str, max_tokens: int) -> tuple[dict[str, Any] | None, dict[str, int]]:
+def _gemini_json(
+    prompt: str, max_tokens: int, model: str | None = None
+) -> tuple[dict[str, Any] | None, dict[str, int]]:
     """One JSON-mode Gemini call. Returns (parsed, usage) or (None, {}).
 
-    When ``THINKING_LEVEL`` is set the call passes ``thinking_config``.
-    On an HTTP 400 the call is retried once without it, and the accepted
-    status is recorded in ``SETTINGS["accepted"]["thinking_level"]``.
+    Passes thinking_config when THINKING_LEVEL is set and temperature when
+    enabled. On HTTP 400 naming a rejected field, retries once without that
+    field and records the outcome in SETTINGS["accepted"].
     """
+    global _LAST_GEMINI_MODEL
     key = _gemini_key()
     if not key or signal_wire.offline():
         return None, {}
@@ -480,16 +509,16 @@ def _gemini_json(prompt: str, max_tokens: int) -> tuple[dict[str, Any] | None, d
         from google.genai import types
     except ImportError:
         return None, {}
-    model = gemini_model()
+    use_model = model or gemini_model()
     level = _thinking_requested()
     client = genai.Client(api_key=key)
 
-    def _call(use_thinking: bool) -> Any:
-        """Run one Gemini generation, with or without thinking_config."""
+    def _call(use_thinking: bool, use_temp: bool) -> Any:
+        """Run one Gemini generation with the given optional fields."""
         kwargs: dict[str, Any] = {
             "response_mime_type": "application/json",
             "max_output_tokens": max_tokens,
-            "temperature": 0.0 if _temperature_enabled() else None,
+            "temperature": 0.0 if (use_temp and _temperature_enabled()) else None,
         }
         if use_thinking and level:
             kwargs["thinking_config"] = types.ThinkingConfig(
@@ -497,19 +526,34 @@ def _gemini_json(prompt: str, max_tokens: int) -> tuple[dict[str, Any] | None, d
             )
         config = types.GenerateContentConfig(**kwargs)
         return client.models.generate_content(
-            model=model, contents=prompt, config=config
+            model=use_model, contents=prompt, config=config
         )
 
     try:
+        use_thinking = bool(level)
+        use_temp = _temperature_enabled()
         try:
-            response = _call(bool(level))
+            response = _call(use_thinking, use_temp)
             if level:
                 _record_thinking(level, True, "ACCEPTED")
+            if use_temp:
+                _record_temperature(True, "ACCEPTED")
         except Exception as exc:
-            if level and _is_http_400(exc):
+            if not _is_http_400(exc):
+                raise
+            text_lower = str(exc).lower()
+            if "thinking" in text_lower and use_thinking:
                 logger.warning("gemini thinking_config rejected (HTTP 400); retrying without it")
                 _record_thinking(level, False, "REJECTED_HTTP_400_RETRIED_WITHOUT")
-                response = _call(False)
+                response = _call(False, use_temp)
+                if use_temp:
+                    _record_temperature(True, "ACCEPTED_AFTER_THINKING_RETRY")
+            elif "temperature" in text_lower and use_temp:
+                logger.warning("gemini temperature rejected (HTTP 400); retrying without it")
+                _record_temperature(False, "REJECTED_HTTP_400_RETRIED_WITHOUT")
+                if level:
+                    _record_thinking(level, True, "ACCEPTED_AFTER_TEMPERATURE_RETRY")
+                response = _call(use_thinking, False)
             else:
                 raise
         text = getattr(response, "text", "") or ""
@@ -518,11 +562,13 @@ def _gemini_json(prompt: str, max_tokens: int) -> tuple[dict[str, Any] | None, d
             "prompt_tokens": int(getattr(usage, "prompt_token_count", 0) or 0),
             "completion_tokens": int(getattr(usage, "candidates_token_count", 0) or 0),
         }
-        return json.loads(text), tokens
-    except Exception as exc:  # 400, 429, timeout, bad JSON
-        logger.warning("gemini call failed: %s", type(exc).__name__)
+        parsed = json.loads(text)
+        _LAST_GEMINI_MODEL = use_model
+        SETTINGS["model"] = use_model
+        return parsed, tokens
+    except Exception as exc:  # 400, 429, 5xx, timeout, bad JSON
+        logger.warning("gemini call failed (%s): %s", use_model, type(exc).__name__)
         return None, {}
-
 
 def _groq_json(prompt: str, max_tokens: int) -> tuple[dict[str, Any] | None, dict[str, int]]:
     key = _groq_key()
@@ -559,18 +605,21 @@ def _groq_json(prompt: str, max_tokens: int) -> tuple[dict[str, Any] | None, dic
 
 
 def _json_call(prompt: str, max_tokens: int) -> tuple[dict[str, Any] | None, dict[str, int], str]:
-    """Try each configured provider in order; report which one answered."""
-    for provider in route():
-        if provider == "gemini":
-            parsed, tokens = _gemini_json(prompt, max_tokens)
+    """Try each route entry in order; report which provider answered.
+
+    A single GEMINI_API_KEY tries gemini-4-hydrogen first and fails over on
+    HTTP 429/5xx/timeout to gemini-3.8-flash, then to Groq, then deterministic.
+    """
+    for entry in route():
+        if entry.startswith("gemini:"):
+            parsed, tokens = _gemini_json(prompt, max_tokens, entry.split(":", 1)[1])
             if parsed is not None:
                 return parsed, tokens, "gemini"
-        elif provider == "groq":
+        elif entry == "groq":
             parsed, tokens = _groq_json(prompt, max_tokens)
             if parsed is not None:
                 return parsed, tokens, "groq"
     return None, {}, "deterministic"
-
 
 def _clean_points(payload: dict[str, Any] | None, key: str = "points") -> list[str]:
     """Clean a list of LLM text points in desk prose (max 4, 280 chars)."""
@@ -777,7 +826,7 @@ def smoke_test() -> dict[str, Any]:
     )
     if probe is not None:
         SETTINGS["provider"] = provider
-        SETTINGS["model"] = gemini_model() if provider == "gemini" else groq_model()
+        SETTINGS["model"] = _model_for_provider(provider)
         for key in ("thinking_level", "temperature", "json_mode"):
             SETTINGS["accepted"][key]["accepted"] = True
             SETTINGS["accepted"][key]["status"] = "ACCEPTED"
@@ -910,7 +959,7 @@ def analyze_item(
         usage["completion_tokens"] += int(hop_usage.get("completion_tokens", 0) or 0)
         if first_hop.get("provider") not in (None, "deterministic"):
             provider = str(first_hop["provider"])
-            model = gemini_model() if provider == "gemini" else groq_model()
+            model = _model_for_provider(provider)
 
     if allow_llm and not blocked and route()[0] != "deterministic":
         cited = ", ".join(_verified_doc_ids(claims)) or "none"
@@ -921,7 +970,7 @@ def analyze_item(
         )
         if parsed is not None:
             provider = provider_used
-            model = gemini_model() if provider == "gemini" else groq_model()
+            model = _model_for_provider(provider)
             usage["prompt_tokens"] += int(tokens.get("prompt_tokens", 0) or 0)
             usage["completion_tokens"] += int(tokens.get("completion_tokens", 0) or 0)
             thesis = _clean_desk_prose(str(parsed.get("thesis") or ""))

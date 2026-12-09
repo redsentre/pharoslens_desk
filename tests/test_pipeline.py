@@ -346,3 +346,48 @@ def test_gemini_thinking_config_http400_fallback(monkeypatch):
         assert accepted["status"] == "REJECTED_HTTP_400_RETRIED_WITHOUT"
     finally:
         agora_council.SETTINGS["accepted"]["thinking_level"] = saved
+
+def test_gemini_cascade_429_failover(monkeypatch):
+    """gemini-4-hydrogen 429 must fail over to gemini-3.8-flash."""
+    import types as _types_module
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    seen: list[str] = []
+
+    class FakeModels:
+        """Fake Gemini models; hydrogen returns HTTP 429."""
+
+        def generate_content(self, model, contents, config):
+            """Raise 429 for hydrogen, succeed for flash."""
+            seen.append(model)
+            if model == "gemini-4-hydrogen":
+                raise RuntimeError("429 RESOURCE_EXHAUSTED quota")
+            return _types_module.SimpleNamespace(
+                text='{"ok": true}',
+                usage_metadata=_types_module.SimpleNamespace(
+                    prompt_token_count=4, candidates_token_count=2
+                ),
+            )
+
+    class FakeClient:
+        """Fake Gemini client."""
+
+        def __init__(self, api_key=None):
+            self.models = FakeModels()
+
+    assert agora_council.gemini_model() == "gemini-4-hydrogen"
+    assert agora_council.gemini_fallback_model() == "gemini-3.8-flash"
+    assert agora_council.route()[0] == "gemini:gemini-4-hydrogen"
+    assert agora_council.route()[1] == "gemini:gemini-3.8-flash"
+    with patch.object(signal_wire, "offline", return_value=False), patch(
+        "google.genai.Client", FakeClient
+    ):
+        parsed, tokens, provider = agora_council._json_call("p", 50)
+    assert parsed == {"ok": True}
+    assert provider == "gemini"
+    assert seen == ["gemini-4-hydrogen", "gemini-3.8-flash"]
+    assert agora_council.SETTINGS["model"] == "gemini-3.8-flash"
+    assert agora_council._model_for_provider("gemini") == "gemini-3.8-flash"
