@@ -183,9 +183,12 @@ service still starts and answers with the deterministic council.
   deterministic fixture is the last resort. `/health` reports which mode is in
   use (`LIVE`, `CACHED` or `FIXTURE`).
 - Startup-verified RSS feeds, declared active only after HTTP 200 and valid
-  XML: `https://rbi.org.in/pressreleases_rss.xml` and
-  `https://www.sebi.gov.in/sebirss.xml`. The BSE and NSE feeds are probed too
-  but are not declared active unless they pass at startup.
+  XML. At the last verified startup run the active feeds are
+  `https://rbi.org.in/pressreleases_rss.xml` and
+  `https://www.sebi.gov.in/sebirss.xml`. The BSE and NSE feeds
+  (`https://www.bseindia.com/rss/RssFeed.xml` and
+  `https://www.nseindia.com/api/rss`) are probed at startup but are not
+  declared active unless they pass the same HTTP 200 and valid XML check.
 
 ## Declared LLM providers and models
 
@@ -196,6 +199,7 @@ Configured through `.env` (see `.env.example`):
   `gemini-4-hydrogen` is routed to `gemini-3.8-flash` and the substitution is
   reported.
 - Groq (`GROQ_API_KEY`, `GROQ_MODEL`, default `llama-3.3-70b-versatile`).
+- The deterministic no-LLM fallback described above. It is not a provider.
 - `PRIMARY_PROVIDER` selects the active provider; the other is the automatic
   failover on HTTP 429 or timeout. With no key the route ends at the
   deterministic no-LLM fallback, so the demo never fails.
@@ -244,7 +248,9 @@ one. Last local run:
 ## AI coding assistants
 
 Built during the promptwaves hackathon (9-10 December 2026) with the help of
-Buffy, a coding agent in Freebuff. All generated code was reviewed and tested
+Buffy, a coding agent in Freebuff, with Claude model assistance through the
+Freebuff platform. Runtime inference uses only the Google Gemini models and
+the Groq models declared above. All generated code was reviewed and tested
 by the author.
 
 ## Disclaimer

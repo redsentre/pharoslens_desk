@@ -5,9 +5,14 @@ from __future__ import annotations
 import json
 import re
 
+import asyncio
+from unittest.mock import patch
+
 from fastapi.testclient import TestClient
 
+import agora_council
 import server
+import signal_wire
 
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
 
@@ -186,3 +191,158 @@ def test_analyze_output_has_no_dashes_or_emoji():
         ):
             assert "\u2014" not in text
             assert "\u2013" not in text
+DIVIDEND_TEXT = "Infosys announced a dividend of Rs 25 per share on 9 December 2026."
+
+
+def test_two_hop_mocked_llm_flow_and_hallucination_drop(monkeypatch):
+    """Mocked Bull+Bear -> Skeptic -> Judge flow; verifier drops fakes."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    documents = {
+        "doc-1": {
+            "clean_text": DIVIDEND_TEXT,
+            "quarantined": False,
+            "tier": "TIER_1_OFFICIAL",
+        }
+    }
+    snapshot = signal_wire.fixture_snapshot()
+    calls = []
+
+    def fake_json_call(prompt, max_tokens):
+        """Return scripted JSON per role and record call order."""
+        if "You are the Bull" in prompt:
+            calls.append("bull")
+            return (
+                {
+                    "points": ["Dividend supports near term cash return."],
+                    "citations": ["doc-1"],
+                    "claims": [
+                        {
+                            "doc_id": "doc-1",
+                            "exact_quote": DIVIDEND_TEXT,
+                            "claim": "Infosys announced a dividend of Rs 25 per share.",
+                            "cited_number": 25,
+                        },
+                        {
+                            "doc_id": "doc-1",
+                            "exact_quote": "Infosys announced a dividend of Rs 999 per share in December 2026.",
+                            "claim": "Infosys announced a dividend of Rs 999 per share.",
+                            "cited_number": 999,
+                        },
+                    ],
+                },
+                {"prompt_tokens": 10, "completion_tokens": 5},
+                "gemini",
+            )
+        if "You are the Bear" in prompt:
+            calls.append("bear")
+            return (
+                {
+                    "points": ["Dividend does not change earnings path."],
+                    "citations": ["doc-1"],
+                    "claims": [
+                        {
+                            "doc_id": "doc-1",
+                            "exact_quote": "Infosys announced a dividend of Rs 888 per share in December 2026.",
+                            "claim": "Infosys announced a dividend of Rs 888 per share.",
+                            "cited_number": 888,
+                        }
+                    ],
+                },
+                {"prompt_tokens": 10, "completion_tokens": 5},
+                "gemini",
+            )
+        if "You are the Skeptic" in prompt:
+            calls.append("skeptic")
+            return (
+                {
+                    "rebuttals": ["Bull overstates a small dividend."],
+                    "citations": ["doc-1"],
+                    "verdict": "Only the Rs 25 claim verified.",
+                },
+                {"prompt_tokens": 8, "completion_tokens": 4},
+                "gemini",
+            )
+        if "You are the Judge" in prompt:
+            calls.append("judge")
+            return (
+                {
+                    "thesis": "Verified dividend claim doc-1; view unchanged in size.",
+                    "cited_adjustment": 99,
+                    "citations": ["doc-1"],
+                },
+                {"prompt_tokens": 8, "completion_tokens": 4},
+                "gemini",
+            )
+        return None, {}, "deterministic"
+
+    with patch.object(signal_wire, "offline", return_value=False), patch.object(
+        __import__("agora_council"), "_json_call", side_effect=fake_json_call
+    ):
+        hop = asyncio.run(agora_council.gather_first_hop(documents, snapshot))
+
+    assert calls.index("bull") < calls.index("skeptic")
+    assert calls.index("bear") < calls.index("skeptic")
+    assert calls.index("skeptic") < calls.index("judge")
+    rejected_numbers = {
+        item.get("cited_number") for item in hop["llm_rejected"]
+    }
+    assert 999 in rejected_numbers or 888 in rejected_numbers
+    assert hop["llm_accepted"]
+
+    agora_council.clear_cache()
+    result = agora_council.analyze_item(
+        documents, snapshot, allow_llm=False, first_hop=hop
+    )
+    assert result["debate"]["bull"]["points"] == [
+        "Dividend supports near term cash return."
+    ]
+    assert result["debate"]["skeptic"]["rebuttals"] == [
+        "Bull overstates a small dividend."
+    ]
+    assert "doc-1" in result["debate"]["judge"]["thesis"]
+    assert result["cited_adjustment"] != 99
+    assert abs(result["cited_adjustment"]) <= result["adjustment_cap"]
+    assert result["provider"] == "gemini"
+
+
+def test_gemini_thinking_config_http400_fallback(monkeypatch):
+    """HTTP 400 on thinking_config retries once without it."""
+    import types as _types_module
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("THINKING_LEVEL", "low")
+    saved = dict(agora_council.SETTINGS["accepted"]["thinking_level"])
+
+    class FakeModels:
+        """Fake models API that rejects thinking_config once."""
+
+        def generate_content(self, model, contents, config):
+            """Raise HTTP 400 when thinking_config is present."""
+            if getattr(config, "thinking_config", None) is not None:
+                raise RuntimeError("400 Bad Request: thinking_config invalid")
+            return _types_module.SimpleNamespace(
+                text='{"ok": true}',
+                usage_metadata=_types_module.SimpleNamespace(
+                    prompt_token_count=3, candidates_token_count=2
+                ),
+            )
+
+    class FakeClient:
+        """Fake Gemini client."""
+
+        def __init__(self, api_key=None):
+            self.models = FakeModels()
+
+    try:
+        with patch.object(signal_wire, "offline", return_value=False), patch(
+            "google.genai.Client", FakeClient
+        ):
+            parsed, tokens = agora_council._gemini_json("prompt", 100)
+        assert parsed == {"ok": True}
+        assert tokens["prompt_tokens"] == 3
+        accepted = agora_council.SETTINGS["accepted"]["thinking_level"]
+        assert accepted["requested"] == "low"
+        assert accepted["accepted"] is False
+        assert accepted["status"] == "REJECTED_HTTP_400_RETRIED_WITHOUT"
+    finally:
+        agora_council.SETTINGS["accepted"]["thinking_level"] = saved

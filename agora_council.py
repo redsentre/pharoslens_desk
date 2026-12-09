@@ -442,8 +442,36 @@ def hinglish_receipt(
 # --------------------------------------------------------------------------
 
 
+def _is_http_400(exc: BaseException) -> bool:
+    """True when an exception looks like an HTTP 400 response."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    status = getattr(exc, "status", None)
+    text = f"{type(exc).__name__} {exc}"
+    lowered = str(status).lower()
+    return code == 400 or status == 400 or "400" in text or "bad request" in lowered or "invalid_argument" in lowered
+
+
+def _thinking_requested() -> str:
+    """The THINKING_LEVEL requested for Gemini calls (empty when unset)."""
+    return _env("THINKING_LEVEL")
+
+
+def _record_thinking(level: str, accepted: bool, status: str) -> None:
+    """Record the thinking_config outcome in SETTINGS['accepted']."""
+    SETTINGS["accepted"]["thinking_level"] = {
+        "requested": level or None,
+        "accepted": accepted,
+        "status": status,
+    }
+
+
 def _gemini_json(prompt: str, max_tokens: int) -> tuple[dict[str, Any] | None, dict[str, int]]:
-    """One JSON-mode Gemini call. Returns (parsed, usage) or (None, {})."""
+    """One JSON-mode Gemini call. Returns (parsed, usage) or (None, {}).
+
+    When ``THINKING_LEVEL`` is set the call passes ``thinking_config``.
+    On an HTTP 400 the call is retried once without it, and the accepted
+    status is recorded in ``SETTINGS["accepted"]["thinking_level"]``.
+    """
     key = _gemini_key()
     if not key or signal_wire.offline():
         return None, {}
@@ -453,16 +481,37 @@ def _gemini_json(prompt: str, max_tokens: int) -> tuple[dict[str, Any] | None, d
     except ImportError:
         return None, {}
     model = gemini_model()
-    try:
-        client = genai.Client(api_key=key)
-        config = types.GenerateContentConfig(
-            response_mime_type="application/json",
-            max_output_tokens=max_tokens,
-            temperature=0.0 if _temperature_enabled() else None,
-        )
-        response = client.models.generate_content(
+    level = _thinking_requested()
+    client = genai.Client(api_key=key)
+
+    def _call(use_thinking: bool) -> Any:
+        """Run one Gemini generation, with or without thinking_config."""
+        kwargs: dict[str, Any] = {
+            "response_mime_type": "application/json",
+            "max_output_tokens": max_tokens,
+            "temperature": 0.0 if _temperature_enabled() else None,
+        }
+        if use_thinking and level:
+            kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=str(level).upper()
+            )
+        config = types.GenerateContentConfig(**kwargs)
+        return client.models.generate_content(
             model=model, contents=prompt, config=config
         )
+
+    try:
+        try:
+            response = _call(bool(level))
+            if level:
+                _record_thinking(level, True, "ACCEPTED")
+        except Exception as exc:
+            if level and _is_http_400(exc):
+                logger.warning("gemini thinking_config rejected (HTTP 400); retrying without it")
+                _record_thinking(level, False, "REJECTED_HTTP_400_RETRIED_WITHOUT")
+                response = _call(False)
+            else:
+                raise
         text = getattr(response, "text", "") or ""
         usage = getattr(response, "usage_metadata", None)
         tokens = {
@@ -523,13 +572,72 @@ def _json_call(prompt: str, max_tokens: int) -> tuple[dict[str, Any] | None, dic
     return None, {}, "deterministic"
 
 
+def _clean_points(payload: dict[str, Any] | None, key: str = "points") -> list[str]:
+    """Clean a list of LLM text points in desk prose (max 4, 280 chars)."""
+    if not payload:
+        return []
+    return [
+        _clean_desk_prose(str(point))[:280]
+        for point in payload.get(key, [])
+        if isinstance(point, str)
+    ][:4]
+
+
+def _llm_candidates(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Normalise LLM candidate claims to verifier input dicts."""
+    if not payload:
+        return []
+    raw = payload.get("claims") or []
+    out: list[dict[str, Any]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                out.append(
+                    {
+                        "doc_id": str(item.get("doc_id") or ""),
+                        "exact_quote": str(item.get("exact_quote") or ""),
+                        "claim": str(item.get("claim") or ""),
+                        "cited_number": item.get("cited_number"),
+                    }
+                )
+    return out
+
+
+def _verify_llm_claims(
+    documents: dict[str, dict[str, Any]],
+    snapshot: dict[str, Any],
+    payloads: list[dict[str, Any] | None],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Filter LLM candidate claims through lens_verifier.verify_claims."""
+    candidates: list[dict[str, Any]] = []
+    for payload in payloads:
+        candidates.extend(_llm_candidates(payload))
+    if not candidates:
+        return [], []
+    report = lens_verifier.verify_claims(
+        candidates, documents, signal_wire.snapshot_numbers(snapshot)
+    )
+    return report["accepted"], report["rejected"]
+
+
+def _add_usage(usage: dict[str, Any], tokens: dict[str, int]) -> None:
+    """Add one call's token counts into the running usage dict."""
+    usage["prompt_tokens"] += int(tokens.get("prompt_tokens", 0) or 0)
+    usage["completion_tokens"] += int(tokens.get("completion_tokens", 0) or 0)
+
+
 async def gather_first_hop(
     documents: dict[str, dict[str, Any]], snapshot: dict[str, Any]
 ) -> dict[str, Any]:
-    """Run the Bull and Bear prompts in parallel with ``asyncio.gather``.
+    """Run Hop 1 (parallel Bull + Bear) and Hop 2 (Skeptic), then Judge.
 
-    Returns {} when no provider key is configured or every document is
-    quarantined. The deterministic council text is then used unchanged.
+    Hop 1 asks Bull and Bear for ``points`` plus candidate ``claims``.
+    Every candidate claim is verified in pure Python by
+    ``lens_verifier.verify_claims()``; a hallucinated claim never reaches
+    the Skeptic or the Judge. Hop 2 runs a Skeptic LLM call on the verified
+    Bull and Bear output, then passes Bull, Bear and Skeptic into the Judge.
+    Returns {} when offline, when no key is configured, or when every
+    document is quarantined.
     """
     if signal_wire.offline() or not (_gemini_key() or _groq_key()):
         return {}
@@ -537,26 +645,80 @@ async def gather_first_hop(
         return {}
     import asyncio
 
-    bull_prompt = _prompt(documents, "Bull") + (
-        ' Reply as JSON: {"points": ["..."], "citations": ["doc_id"]}.'
+    claim_shape = (
+        ' Reply as JSON: {"points": ["..."], "citations": ["doc_id"], '
+        '"claims": [{"doc_id": "...", "exact_quote": "...", '
+        '"claim": "...", "cited_number": 25}]}. '
+        "Extract candidate claims (actor, action, magnitude) from the admitted "
+        "text. Quote verbatim. Never invent a number."
     )
-    bear_prompt = _prompt(documents, "Bear") + (
-        ' Reply as JSON: {"points": ["..."], "citations": ["doc_id"]}.'
-    )
+    bull_prompt = _prompt(documents, "Bull") + claim_shape
+    bear_prompt = _prompt(documents, "Bear") + claim_shape
     bull_result, bear_result = await asyncio.gather(
         asyncio.to_thread(_json_call, bull_prompt, 500),
         asyncio.to_thread(_json_call, bear_prompt, 500),
     )
     bull, bull_tokens, bull_provider = bull_result
     bear, bear_tokens, bear_provider = bear_result
-    usage = {
-        "prompt_tokens": bull_tokens.get("prompt_tokens", 0)
-        + bear_tokens.get("prompt_tokens", 0),
-        "completion_tokens": bull_tokens.get("completion_tokens", 0)
-        + bear_tokens.get("completion_tokens", 0),
-    }
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    _add_usage(usage, bull_tokens)
+    _add_usage(usage, bear_tokens)
     provider = bull_provider if bull_provider != "deterministic" else bear_provider
-    return {"bull": bull, "bear": bear, "usage": usage, "provider": provider}
+
+    llm_accepted, llm_rejected = _verify_llm_claims(documents, snapshot, [bull, bear])
+
+    # Hop 2: Skeptic rebuts the verified Bull and Bear output.
+    verified_ids = _verified_doc_ids(llm_accepted)
+    skeptic_prompt = (
+        DESK_STYLE + "\n"
+        "You are the Skeptic in a market reasoning council. "
+        "Write direct rebuttals to the Bull and Bear arguments below. "
+        "Reply as JSON: "
+        '{"rebuttals": ["..."], "citations": ["doc_id"], "verdict": "..."}.\n'
+        f"Bull: {json.dumps(_clean_points(bull))}\n"
+        f"Bear: {json.dumps(_clean_points(bear))}\n"
+        f"Citations: {json.dumps(bull.get('citations') if bull else [])} and "
+        f"{json.dumps(bear.get('citations') if bear else [])}. "
+        f"Verified claim doc_ids: {json.dumps(verified_ids)}. "
+        "Never invent a number."
+    )
+    skeptic, skeptic_tokens, skeptic_provider = await asyncio.to_thread(
+        _json_call, skeptic_prompt, 500
+    )
+    _add_usage(usage, skeptic_tokens)
+    if skeptic_provider != "deterministic":
+        provider = skeptic_provider
+
+    judge_prompt = (
+        DESK_STYLE + "\n"
+        "You are the Judge in a market reasoning council. "
+        "Form a thesis and a cited_adjustment from the debate below. "
+        "Python clamps the adjustment, so never exceed the tier cap. "
+        "Reply as JSON: "
+        '{"thesis": "...", "cited_adjustment": 0, "citations": ["doc_id"]}.\n'
+        f"Bull: {json.dumps(_clean_points(bull))}\n"
+        f"Bear: {json.dumps(_clean_points(bear))}\n"
+        f"Skeptic: {json.dumps(_clean_points(skeptic, 'rebuttals'))}\n"
+        f"Verified claim doc_ids: {json.dumps(verified_ids)}. "
+        "Never invent a number."
+    )
+    judge, judge_tokens, judge_provider = await asyncio.to_thread(
+        _json_call, judge_prompt, 600
+    )
+    _add_usage(usage, judge_tokens)
+    if judge_provider != "deterministic":
+        provider = judge_provider
+
+    return {
+        "bull": bull,
+        "bear": bear,
+        "skeptic": skeptic,
+        "judge": judge,
+        "llm_accepted": llm_accepted,
+        "llm_rejected": llm_rejected,
+        "usage": usage,
+        "provider": provider,
+    }
 
 
 def _prompt(documents: dict[str, dict[str, Any]], role: str) -> str:
@@ -657,6 +819,21 @@ def analyze_item(
     accepted, rejected = _evidence_claims(documents, snapshot) if admitted else ([], [])
 
     if not admitted or not accepted:
+        # Deterministic fallback extraction is used when offline or when no
+        # API keys are configured. The LLM Hop 1 candidates are verified
+        # through lens_verifier in gather_first_hop and only kept when the
+        # deterministic path found nothing.
+        llm_accepted: list[dict[str, Any]] = []
+        if first_hop and isinstance(first_hop.get("llm_accepted"), list):
+            llm_accepted = [
+                item
+                for item in first_hop["llm_accepted"]
+                if isinstance(item, dict)
+            ]
+        if llm_accepted:
+            accepted = llm_accepted
+            rejected = list(first_hop.get("llm_rejected") or [])
+    if not accepted:
         blocked = True
         tier = str((next(iter(documents.values()), {}) or {}).get("tier") or "TIER_3_SOCIAL")
         adjustment, cap, note = 0.0, 0, "no verified claims admitted"
@@ -703,16 +880,12 @@ def analyze_item(
     provider = "deterministic"
     model = "no-llm-fallback"
 
-    # Apply the parallel Bull/Bear hop, but only with verified citations.
+    # Apply the 2-hop Bull/Bear/Skeptic/Judge output, but only with verified citations.
     if first_hop and claims:
         verified_ids = set(_verified_doc_ids(claims))
         for side in ("bull", "bear"):
             payload = first_hop.get(side) or {}
-            points = [
-                _clean_desk_prose(str(point))[:280]
-                for point in payload.get("points", [])
-                if isinstance(point, str)
-            ][:4]
+            points = _clean_points(payload)
             citations = [
                 str(doc_id)
                 for doc_id in payload.get("citations", [])
@@ -721,6 +894,17 @@ def analyze_item(
             if points and citations:
                 texts[side]["points"] = points
                 texts[side]["citations"] = citations
+        skeptic_payload = first_hop.get("skeptic") or {}
+        skeptic_text = _clean_points(skeptic_payload, "rebuttals")
+        if skeptic_text:
+            texts["skeptic"]["rebuttals"] = skeptic_text[:4]
+        judge_payload = first_hop.get("judge") or {}
+        judge_thesis = _clean_desk_prose(str(judge_payload.get("thesis") or ""))
+        if judge_thesis:
+            cited = judge_payload.get("citations") or []
+            cites_verified = any(str(doc_id) in verified_ids for doc_id in cited) if cited else True
+            if cites_verified or any(doc_id in judge_thesis for doc_id in verified_ids):
+                texts["judge"]["thesis"] = judge_thesis[:400]
         hop_usage = first_hop.get("usage") or {}
         usage["prompt_tokens"] += int(hop_usage.get("prompt_tokens", 0) or 0)
         usage["completion_tokens"] += int(hop_usage.get("completion_tokens", 0) or 0)
@@ -796,7 +980,6 @@ def analyze_item(
     }
     _CACHE[digest] = result
     return json.loads(json.dumps(result))
-
 
 def cache_size() -> int:
     """Number of entries in the admitted-hash cache."""

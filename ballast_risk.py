@@ -85,16 +85,24 @@ def _apply_caps(raw: dict[str, float]) -> dict[str, float]:
         equity = sum(weights.values())
         room = 1.0 - equity
         if room > 1e-9:
+            sector_now = _sector_totals(weights)
             open_symbols = [
                 symbol
                 for symbol, weight in weights.items()
                 if weight < single - 1e-9
-                and _sector_totals(weights)[_sector_of(symbol)] < sector_cap - 1e-9
+                and sector_now[_sector_of(symbol)] < sector_cap - 1e-9
             ]
             if open_symbols:
                 share = room / len(open_symbols)
                 for symbol in open_symbols:
-                    weights[symbol] = min(single, weights[symbol] + share)
+                    sector = _sector_of(symbol)
+                    sector_room = max(sector_cap - sector_now[sector], 0.0)
+                    increment = min(
+                        share, single - weights[symbol], sector_room
+                    )
+                    if increment > 0:
+                        weights[symbol] += increment
+                        sector_now[sector] += increment
                 changed = True
         if not changed and abs(sum(weights.values()) - 1.0) < 1e-9:
             break
@@ -166,11 +174,16 @@ def allocate(snapshot: dict[str, Any], adjustment_pp: float = 0.0) -> dict[str, 
         "projected_drawdown_pct": round(drawdown * 100.0, 2),
         "caps_pct": dict(CAPS),
         "cap_check": {
+            # weights and sector totals are fractions (0.0 to 1.0) here, while
+            # CAPS are percentages, so convert with value * 100.0 before the
+            # comparison. The old code compared fractions to 25.0 / 40.0 and
+            # therefore always reported True.
             "single_stock_ok": all(
-                value <= CAPS["single_stock_pct"] + 0.01 for value in weights.values()
+                value * 100.0 <= CAPS["single_stock_pct"] + 0.01
+                for value in weights.values()
             ),
             "sector_ok": all(
-                value <= CAPS["sector_pct"] + 0.01
+                value * 100.0 <= CAPS["sector_pct"] + 0.01
                 for value in _sector_totals(weights).values()
             ),
             "drawdown_ok": drawdown * 100.0 <= CAPS["max_drawdown_pct"] + 0.01,
