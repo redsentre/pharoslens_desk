@@ -136,7 +136,7 @@ def wrap_spotlight(clean_text: str, doc_id: str, nonce_value: str | None = None)
     tags remain unescaped.
     """
     nonce_value = nonce_value or make_nonce()
-    safe_id = re.sub(r"[^\w.:-]", "_", doc_id.strip()) or "doc"
+    safe_id = re.sub(r"[^A-Za-z0-9_.:-]", "_", doc_id.strip()) or "doc"
     body = neutralize_doc_delimiters(clean_text)
     return f'<doc_{nonce_value} id="{safe_id}">\n{body}\n</doc_{nonce_value}>'
 

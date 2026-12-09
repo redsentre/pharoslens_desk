@@ -28,9 +28,12 @@ SPOTLIGHT_TAG_RE = re.compile(r"</?doc_[A-Za-z0-9]+(?:\s+[^<>]*)?/?>")
 NUMBER_RE = re.compile(
     r"(?<![\w.])[-+]?(?P<num>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
     r"(?!\d)"
-    r"(?:\s*(?:%|percent|per\s+cent|bps|bp|basis\s+points?))?",
+    r"(?:\s*(?P<unit>%|percent|per\s+cent|bps|bp|basis\s+points?))?",
     re.IGNORECASE,
 )
+
+BPS_UNITS = frozenset({"bps", "bp", "basis point", "basis points", "basis pts"})
+PCT_UNITS = frozenset({"%", "percent", "per cent"})
 
 
 def strip_spotlight_tags(text: str) -> str:
@@ -43,14 +46,29 @@ def unwrap_document(text: str) -> str:
     return strip_spotlight_tags(text)
 
 
+def _clean_unit(unit: str | None) -> str:
+    return re.sub(r"\s+", " ", (unit or "").strip().lower())
+
+
 def extract_numbers(text: str) -> list[float]:
-    """Return every numeric token in the text as a float."""
+    """Return every numeric token in the text as a float, plus unit forms.
+
+    A basis-point value also yields its percent form (25 bps -> 0.25), and a
+    percent value also yields its basis-point form (0.25% -> 25.0), so the
+    same figure matches whichever unit the claim uses.
+    """
     values: list[float] = []
     for match in NUMBER_RE.finditer(text or ""):
         try:
-            values.append(float(match.group("num").replace(",", "")))
+            value = float(match.group("num").replace(",", ""))
         except ValueError:
             continue
+        values.append(value)
+        unit = _clean_unit(match.group("unit"))
+        if unit in BPS_UNITS:
+            values.append(value / 100.0)
+        elif unit in PCT_UNITS:
+            values.append(value * 100.0)
     return values
 
 
