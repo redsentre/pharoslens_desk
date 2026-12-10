@@ -1,6 +1,7 @@
 /* PharosLens desk: seamless smoked obsidian glass, monochrome editorial rail. */
 
 :root {
+  color-scheme: dark;
   --bg: #050505;
   --surface: #090c10;
   --surface-alt: #0f141c;
@@ -27,6 +28,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #f5f4f0;
   --surface: #ebe9e3;
   --surface-alt: #e2dfd7;
@@ -571,6 +573,19 @@ select {
 }
 
 select:hover { border-color: var(--hairline-strong); }
+
+/* The popup list follows the page palette instead of the white system sheet. */
+select option {
+  background-color: var(--bg);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 0.875rem;
+}
+
+select option:checked {
+  background-color: var(--surface-alt);
+  color: var(--ink);
+}
 
 textarea:focus,
 select:focus { border-color: var(--focus); }

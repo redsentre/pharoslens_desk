@@ -233,6 +233,8 @@ def test_smoked_glass_surfaces_and_seamless_tables():
     assert "backdrop-filter: blur(16px)" in css
     assert "-webkit-backdrop-filter: blur(16px)" in css
     assert "inset 0 1px 0 rgba(255, 255, 255, 0.14)" in css
+    assert "color-scheme: dark" in css and "color-scheme: light" in css
+    assert "select option {" in css
     assert "--glass: rgba(255, 255, 255, 0.028)" in css
     assert "--glass-field: rgba(255, 255, 255, 0.035)" in css
     assert "--header-tint: rgba(255, 255, 255, 0.035)" in css
