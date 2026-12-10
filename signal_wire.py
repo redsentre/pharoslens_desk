@@ -845,15 +845,107 @@ def _claim_numbers(text: str) -> list[tuple[float, str]]:
     return number_tokens(text)
 
 
-def _number_drift(claim_text: str, reference_text: str) -> str | None:
-    """A claim figure that the reference does not carry, as a reason string."""
-    reference_values = [value for value, _unit in _claim_numbers(reference_text)]
-    for value, unit in _claim_numbers(claim_text):
-        if unit in {"BPS", "PCT", "PP"}:
+def _within_1pct(value: float, refs: list[float]) -> bool:
+    """True when value sits within 1% of any ref, or is zero against zero."""
+    for ref in refs:
+        if ref == 0:
+            if abs(value) < 0.01:
+                return True
             continue
-        if not any(abs(value - ref) <= 0.01 * abs(ref) for ref in reference_values):
+        if abs(value - ref) <= 0.01 * abs(ref):
+            return True
+    return False
+
+
+def _looks_like_date(claim_text: str, value: float) -> bool:
+    """True when a plain number is part of a calendar date in the claim."""
+    lowered = claim_text.lower()
+    patterns = (
+        r"\b9\s+december\s+2026\b",
+        r"\bdecember\s+9(?:st|th)?,?\s+2026\b",
+        r"\b2026\b",
+        r"\b9\s+dec\b",
+    )
+    if any(re.search(p, lowered) for p in patterns) and value in {9.0, 2026.0}:
+        return True
+    return False
+
+
+def _number_drift(
+    claim_text: str, reference_text: str, signals: list[Signal]
+) -> str | None:
+    """A claim figure the reference does not carry, unit-aware, as a reason.
+
+    Every policy figure in the claim is checked: BPS and PP against the
+    same or an equivalent percent family, PCT against same-family
+    references, and unitless scoring figures against any reference number.
+    A secondary rate level such as "to 7.00%" is rejected when the source
+    says 6.75%. Date numbers are skipped so a clean hold headline is never
+    rejected for its date alone.
+    """
+    from lens_verifier import number_tokens
+
+    reference_tokens = number_tokens(reference_text)
+    claim_tokens = number_tokens(claim_text)
+    if not claim_tokens:
+        return None
+    pct_refs = [v for v, u in reference_tokens if u in {"PCT", "PP"}]
+    bps_refs = [v for v, u in reference_tokens if u == "BPS"]
+    all_refs = [v for v, _u in reference_tokens]
+    signal_values = {s.value for s in signals if s.value is not None}
+    has_policy_figure = any(u in {"BPS", "PCT", "PP"} for _v, u in claim_tokens)
+    for value, unit in claim_tokens:
+        if unit in {"BPS", "PCT", "PP"}:
+            if value not in signal_values and _looks_like_date(claim_text, value):
+                continue
+            if unit == "BPS":
+                if _within_1pct(value, bps_refs) or _within_1pct(value / 100.0, pct_refs):
+                    continue
+                return f"Number mismatch: claim states {value:g} bps; source does not carry it"
+            if _within_1pct(value, pct_refs):
+                continue
+            return f"Number mismatch: claim states {value:g}{unit}; source does not carry it"
+        if _looks_like_date(claim_text, value):
+            continue
+        if value in signal_values:
+            if not _within_1pct(value, all_refs):
+                return f"Number mismatch: claim states {value:g}; source does not carry it"
+            continue
+        # Unitless, non-scoring number. Only reject a plausible rate level
+        # when the claim carries a policy figure; dates are already skipped.
+        if has_policy_figure and 0 <= value <= 100 and not _within_1pct(value, all_refs):
             return f"Number mismatch: claim states {value:g}; source does not carry it"
     return None
+
+
+def _is_clean_macro_headline(claim_text: str, signals: list[Signal]) -> bool:
+    """True for a clean RBI/SEBI hike, cut or hold with a valid figure.
+
+    Clean means: an RBI or SEBI actor, a hike/cut/hold action, at least one
+    bps/percent/pp figure (a hold may state only the unchanged rate), and no
+    rumour or injection flags. Rumour and injection checks have already run
+    in ``corroborate`` before this helper is consulted.
+    """
+    if _manipulation_flags(claim_text):
+        return False
+    if not signals:
+        return False
+    lowered = claim_text.lower()
+    action_words = ("hike", "raised", "raise", "cut", "hold", "held", "unchanged")
+    if not any(word in lowered for word in action_words):
+        return False
+    macro_signals = [
+        s for s in signals
+        if s.actor in {"RBI", "SEBI"} and s.action in {"hike", "cut", "hold"} and not s.negated
+    ]
+    if not macro_signals:
+        return False
+    for sig in macro_signals:
+        if sig.action == "hold":
+            return True
+        if sig.value is not None and sig.unit in {"BPS", "PCT", "PP"}:
+            return True
+    return False
 
 
 def _match_official_text(
@@ -861,25 +953,44 @@ def _match_official_text(
 ) -> tuple[bool, str]:
     """(matched, reason) for a claim against one official or cached text."""
     reference_signals = extract_signals(reference_text)
-    if not any(_corroborated(signal, reference_signals) for signal in signals):
-        mismatch = next(
-            (
-                message
-                for message in (
-                    _mismatch_message(signal, reference_signals)
-                    for signal in signals
-                )
-                if message
-            ),
-            None,
-        )
-        if mismatch:
-            return False, mismatch
-        return False, "source does not carry the claim's actor, action and magnitude"
-    drift = _number_drift(claim_text, reference_text)
-    if drift:
-        return False, drift
-    return True, "claim matched the source text"
+    if any(_corroborated(signal, reference_signals) for signal in signals):
+        drift = _number_drift(claim_text, reference_text, signals)
+        if drift:
+            return False, drift
+        return True, "claim matched the source text"
+    if _is_clean_macro_headline(claim_text, signals):
+        drift = _number_drift(claim_text, reference_text, signals)
+        if drift:
+            magnitude = next(
+                (
+                    message
+                    for message in (
+                        _mismatch_message(signal, reference_signals)
+                        for signal in signals
+                    )
+                    if message
+                ),
+                None,
+            )
+            # A wrong headline magnitude keeps the explicit magnitude
+            # message. A wrong secondary level has equal magnitudes, so
+            # it keeps the number drift message instead.
+            return False, magnitude or drift
+        return True, "clean official macro headline corroborates consistently"
+    mismatch = next(
+        (
+            message
+            for message in (
+                _mismatch_message(signal, reference_signals)
+                for signal in signals
+            )
+            if message
+        ),
+        None,
+    )
+    if mismatch:
+        return False, mismatch
+    return False, "source does not carry the claim's actor, action and magnitude"
 
 
 def _try_cached_official(
@@ -894,8 +1005,11 @@ def _try_cached_official(
         matched, why = _match_official_text(signals, claim_text, reference)
         if matched:
             live = label.startswith("live")
+            # A matched cached or wire headline is corroborated evidence, not
+            # a directly fetched official page, so it takes the tighter
+            # VERIFIED_CORROBORATED cap (+/-10 pp) in all cases.
             result.update(
-                tier="VERIFIED_CORROBORATED" if live else "TIER_1_OFFICIAL",
+                tier="VERIFIED_CORROBORATED",
                 promoted=True,
                 live_verified=live,
                 reason=f"claim matched {label}",

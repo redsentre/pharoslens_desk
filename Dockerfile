@@ -16,16 +16,14 @@ RUN apt-get update \
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Run as an unprivileged user. The cache folder stays writable by appuser.
-RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser
-
 # Explicit runtime files only. No tests, no venv, no local secrets.
+# No COPY cache/: a fresh clone or zip has no runtime cache, so the image
+# build must not depend on it. The folder is created in-image below.
 COPY beacon_guard.py lens_verifier.py signal_wire.py agora_council.py \
      ballast_risk.py layered_eval.py quant_charts.py gnani_client.py server.py ./
 COPY ui/ ./ui/
-COPY cache/ ./cache/
 
-RUN chown -R appuser:appuser /app
+RUN mkdir -p /app/cache && useradd -m appuser && chown -R appuser:appuser /app
 USER appuser
 
 # Cloud Run injects PORT (default 8080). Bind 0.0.0.0 in the container only.

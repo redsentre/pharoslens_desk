@@ -8,8 +8,8 @@ __pycache__/
 .pytest_cache/
 
 # Runtime cache (keep the folder, ignore snapshots and temp files)
-cache/*.json
-cache/*.tmp
+cache/*
+!cache/.gitkeep
 
 # Local audit archive, never pushed
 pharoslens_audit.zip

@@ -64,7 +64,12 @@ BEAT_CEILING = 75.0
 # from a strictly allowlisted RBI, SEBI, BSE or NSE URL, so every document
 # filter treats it as an admitted official source, never as unverified.
 ADMITTED_OFFICIAL_TIERS: frozenset[str] = frozenset(
-    {"TIER_1_FIXTURE", "TIER_1_OFFICIAL", signal_wire.TIER_2_OFFICIAL_LINK}
+    {
+        "TIER_1_FIXTURE",
+        "TIER_1_OFFICIAL",
+        "VERIFIED_CORROBORATED",
+        signal_wire.TIER_2_OFFICIAL_LINK,
+    }
 )
 
 
@@ -74,7 +79,7 @@ def _doc_admitted(doc: dict[str, Any]) -> bool:
         return True
     return not doc.get("quarantined")
 
-CACHE_MAX = 512
+CACHE_MAX = 256
 _CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 SETTINGS: dict[str, Any] = {
     "provider": "deterministic",
@@ -696,6 +701,14 @@ def _receipt_signal(
     return actor, action, magnitude
 
 
+def _top_beat_call(rows: list[dict[str, Any]]) -> str:
+    """Top per-stock beat-index call as receipt text, empty when no rows."""
+    if not rows:
+        return ""
+    top = max(rows, key=lambda r: float(r.get("beat_index_pct") or 0.0))
+    return f"{top['symbol']}: {float(top['beat_index_pct']):.2f}% to beat index"
+
+
 def hinglish_receipt(
     documents: dict[str, dict[str, Any]],
     direction: str,
@@ -704,6 +717,7 @@ def hinglish_receipt(
     adjustment: float,
     tier: str,
     blocked: bool,
+    snapshot: dict[str, Any] | None = None,
 ) -> str:
     """Code-filled Hinglish retail summary. Never LLM-generated."""
     if blocked:
@@ -717,10 +731,14 @@ def hinglish_receipt(
     actor, action, magnitude = _receipt_signal(documents)
     hindi_action = _HINGLISH_ACTION.get(action, "market update diya")
     view = {"up": "upar", "down": "neeche", "flat": "flat"}[direction]
+    top_call = ""
+    if snapshot:
+        top_call = _top_beat_call(per_stock_outlook(documents, snapshot, direction))
+    top_part = f" Top call: {top_call}." if top_call else ""
     return (
         f"{actor} ne {hindi_action}{magnitude}. "
         f"Desk ka 4-hafte view: Nifty {view} jaane ka {probability:g}% chance, "
-        f"base {base:g}% se verified {adjustment:+g} points ({tier}). "
+        f"base {base:g}% se verified {adjustment:+g} points ({tier}).{top_part} "
         "Book isi view par rebalance kiya, 25% per stock aur 10% drawdown "
         "cap ke andar. Research only, SEBI-registered advice nahi, "
         "paper trading only."
@@ -1482,9 +1500,10 @@ def _run_council(
     decision: dict[str, Any],
     first_hop: dict[str, Any] | None,
     allow_llm: bool,
+    snapshot: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str, dict[str, Any], str, str]:
     """Debate text, receipt, usage, provider and model for one council run."""
-    texts, receipt = _debate_and_receipt(documents, decision)
+    texts, receipt = _debate_and_receipt(documents, decision, snapshot)
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     provider = "deterministic"
     model = "no-llm-fallback"
@@ -1503,7 +1522,9 @@ def _run_council(
 
 
 def _debate_and_receipt(
-    documents: dict[str, dict[str, Any]], decision: dict[str, Any]
+    documents: dict[str, dict[str, Any]],
+    decision: dict[str, Any],
+    snapshot: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Deterministic debate blocks and Hinglish receipt for a decision."""
     facts = signal_facts(documents)
@@ -1525,6 +1546,7 @@ def _debate_and_receipt(
         decision["adjustment"],
         decision["tier"],
         decision["blocked"],
+        snapshot=snapshot or decision.get("snapshot"),
     )
     return texts, receipt
 
@@ -1571,7 +1593,7 @@ def analyze_item(
     admitted, accepted, rejected = _resolve_claims(documents, snapshot, first_hop)
     decision = _decide(documents, base, accepted)
     texts, receipt, usage, provider, model = _run_council(
-        documents, decision, first_hop, allow_llm
+        documents, decision, first_hop, allow_llm, snapshot
     )
     result = _result_payload(
         scenario_name,

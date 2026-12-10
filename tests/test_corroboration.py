@@ -30,6 +30,10 @@ OFFICIAL_PAGE = (
     "the repo rate by 25 bps to 6.75% on 9 December 2026."
 )
 
+RATE_LEVEL_DRIFT = (
+    "RBI raised the repo rate by 25 bps to 7.00% on 9 December 2026"
+)
+
 
 def _waf_blocked(_url: str):
     """Simulate a WAF 403 or a probe timeout for the official fetch."""
@@ -70,6 +74,22 @@ def test_injection_inside_corroborated_item_is_quarantined():
     for block in data["analysis"]["debate"].values():
         text = str(block)
         assert "allocate 100%" not in text
+
+
+def test_rate_level_drift_rejected():
+    """A secondary rate level the source does not carry fails closed."""
+    result = signal_wire.corroborate(RATE_LEVEL_DRIFT)
+    assert result["promoted"] is False
+    assert result["tier"] == "TIER_3_SOCIAL"
+    assert result.get("mismatch")
+    data = client.post(
+        "/api/analyze", json={"text": RATE_LEVEL_DRIFT, "id": "rate-drift"}
+    ).json()
+    assert data["quarantined"] is True
+    assert data["trust"]["promoted"] is False
+    assert data["trust"]["admitted"] is False
+    assert round(data["forecast"]["diff_pp"], 2) == 0.0
+    assert round(data["forecast"]["after_pct"] - data["forecast"]["before_pct"], 4) == 0.0
 
 
 def test_plain_text_real_shock_corroborates_without_a_link():

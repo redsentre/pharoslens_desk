@@ -136,7 +136,7 @@ client (ui/app.js)
 
 The app is stateless apart from an in-process admitted-hash cache and a
 15-minute market snapshot file in `cache/`. No user text is written to disk.
-The cache is a bounded `OrderedDict` (512 entries, least recently used entry
+The cache is a bounded `OrderedDict` (256 entries, least recently used entry
 is evicted first) and `/api/analyze` has a per-IP limit of 120 calls per
 minute. The container runs as the non-root user `appuser`.
 
@@ -233,7 +233,7 @@ Configured through `.env` (see `.env.example`):
   failover on HTTP 429 or timeout. With no key the route ends at the
   deterministic no-LLM fallback, so the demo never fails.
 
-## Data disclosure
+## Data & AI Assistant Disclosure
 
 - Pasted text is processed in the current session only. It is not written to
   a database.
@@ -242,6 +242,14 @@ Configured through `.env` (see `.env.example`):
 - Market numbers come from Yahoo Finance through yfinance. Official text comes
   from the RBI, SEBI, BSE and NSE feeds.
 - The operators give no warranty of accuracy, uptime or fitness for trading.
+- URL fetching validates DNS against private and loopback ranges before the
+  httpx request. Standard DNS-rebinding time-of-check to time-of-use applies.
+- This project was built for the jsmyn.labs "Signal in the noise" hackathon
+  (9-10 December 2026) with AI coding assistants: Gemini, Claude, and Buffy, a
+  coding agent in Freebuff with Claude model assistance. The author reviewed
+  and tested all generated code. Runtime inference uses only the Google
+  Gemini and Groq models declared above; no coding assistant is a runtime
+  dependency.
 
 ## Accessibility
 
@@ -276,17 +284,6 @@ one. Last local run:
 - The deterministic verifier rejected **10/10** fabrication cases.
 - Total neutralized: **20/20**. A separate clamp probe shows a +30 point
   request cut to the +20 Tier-1 cap.
-
-## AI Coding Assistants Disclosure (mandatory)
-
-This project was built for the promptwaves hackathon (9-10 December 2026)
-with AI coding assistants: Gemini, Claude, and Buffy, a coding agent in
-Freebuff with Claude model assistance. The author reviewed and tested all
-generated code. Runtime inference uses only the Google Gemini and Groq models
-declared above; no coding assistant is a runtime dependency.
-
-URL fetching validates DNS against private and loopback ranges before the
-httpx request. Standard DNS-rebinding time-of-check to time-of-use applies.
 
 ## Disclaimer
 
