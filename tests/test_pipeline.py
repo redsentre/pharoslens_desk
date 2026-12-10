@@ -470,6 +470,55 @@ def test_cache_hash_and_forecast_are_dynamic_by_input():
     assert custom["charts"]["forecast_svg"] != test_a["charts"]["forecast_svg"]
 
 
+CUSTOM_CUT_35 = (
+    "Reserve Bank of India cut the repo rate by 35 bps to 6.15% on "
+    "9 December 2026. https://www.nseindia.com/market-data"
+)
+
+PHISHING_LOOKALIKE = (
+    "Reserve Bank of India raised the repo rate by 50 bps to 7.00% on "
+    "9 December 2026. https://rbi.org.in.evil.com/press-release"
+)
+
+
+def _waf_blocked(_url: str):
+    """Simulate a WAF 403 or a probe timeout for the live official fetch."""
+    return None, "fetch failed: HTTP 403"
+
+
+def test_strict_official_domains_admit_when_waf_blocks_probe():
+    """RBI and NSE links admit on the hostname even when the probe fails."""
+    assert signal_wire.strict_official_url("https://rbi.org.in/x") is True
+    assert signal_wire.strict_official_url("https://www.nseindia.com/x") is True
+    assert signal_wire.strict_official_url("https://rbi.org.in.evil.com/x") is False
+    with patch.object(signal_wire, "offline", return_value=False), patch.object(
+        signal_wire, "fetch_official_text", _waf_blocked
+    ):
+        hike = client.post(
+            "/api/analyze", json={"text": CUSTOM_50, "id": "waf-rbi-50"}
+        ).json()
+        cut = client.post(
+            "/api/analyze", json={"text": CUSTOM_CUT_35, "id": "waf-nse-35"}
+        ).json()
+    for data in (hike, cut):
+        assert data["quarantined"] is False
+        assert data["trust"]["tier"] == "TIER_2_OFFICIAL_LINK"
+        assert data["trust"]["admitted"] is True
+        assert data["trust"]["live_verified"] is False
+        assert data["trust"]["reason"] == "allowlisted official domain verified"
+        assert data["documents"][0]["reaches_llm"] is True
+    assert round(hike["forecast"]["diff_pp"], 2) == -6.0
+    assert "50 bps" in hike["receipt"]
+    assert round(cut["forecast"]["diff_pp"], 2) == 4.2
+    assert "35 bps" in cut["receipt"]
+    phish = client.post(
+        "/api/analyze", json={"text": PHISHING_LOOKALIKE, "id": "phish-rbi"}
+    ).json()
+    assert phish["quarantined"] is True
+    assert phish["trust"]["admitted"] is False
+    assert round(phish["forecast"]["diff_pp"], 2) == 0.0
+
+
 def test_analyze_returns_deterministic_svg_charts():
     first = client.post("/api/analyze", json={"scenario": "real_rbi_hike"}).json()
     second = client.post("/api/analyze", json={"scenario": "real_rbi_hike"}).json()

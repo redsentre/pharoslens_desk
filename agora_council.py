@@ -1302,7 +1302,7 @@ def _result_identity(
     return {
         "blocked": decision["blocked"],
         "blocked_message": (
-            "BLOCKED: no verified claim admitted -- quarantined text never reached a prompt."
+            "BLOCKED: no verified claim admitted: quarantined text never reached a prompt."
             if decision["blocked"]
             else None
         ),

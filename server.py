@@ -449,6 +449,7 @@ def _documents_for(
             )
     trust = _trust_for(guard, tier_hint)
     quarantined = guard.quarantined or not trust["promoted"]
+    trust["admitted"] = not quarantined
     documents = {
         guard.doc_id: {
             "doc_id": guard.doc_id,
@@ -500,7 +501,10 @@ def _trust_block(trust: dict[str, Any]) -> dict[str, Any]:
     return {
         "tier": trust["tier"],
         "promoted": trust["promoted"],
+        "admitted": bool(trust.get("admitted", trust["promoted"])),
+        "live_verified": bool(trust.get("live_verified", False)),
         "reason": trust["reason"],
+        "fetch_note": trust.get("fetch_note"),
         "mismatch": trust.get("mismatch"),
         "official_url": trust.get("official_url"),
         "signals": trust.get("signals", []),

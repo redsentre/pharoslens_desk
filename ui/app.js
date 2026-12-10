@@ -244,7 +244,7 @@ function recordDrift(label, drift) {
   if (!Number.isFinite(value)) {
     return;
   }
-  state.drift.push({ label: String(label || "run").slice(0, 26), drift: value });
+  state.drift.push({ label: String(label || "run").slice(0, 40), drift: value });
   renderSvg("drift-chart", driftChart(state.drift.slice(-8)));
 }
 
@@ -252,7 +252,10 @@ function render(data) {
   const analysis = data.analysis || {};
   const forecast = data.forecast || {};
   const debate = analysis.debate || {};
-  const label = data.scenario_label || data.scenario || "Custom pasted item";
+  const pasted = String(data.input_preview || "").replace(/\s+/g, " ").trim();
+  const label = data.scenario
+    ? (data.scenario_label || data.scenario)
+    : (pasted ? pasted.slice(0, 36) + "..." : "Custom pasted item");
 
   setText("run-status", "Analysis complete in " + number(analysis.latency_ms) + " ms.");
   setText("tel-latency", number(analysis.latency_ms) + " ms");

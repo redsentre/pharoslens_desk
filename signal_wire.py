@@ -61,6 +61,21 @@ OFFICIAL_DOMAINS: tuple[str, ...] = (
     "nseindia.com",
 )
 
+# Exact hostnames that may be admitted as TIER_2_OFFICIAL_LINK without a probe.
+# An exact set match rejects look-alikes such as ``rbi.org.in.evil.com``.
+STRICT_OFFICIAL_HOSTS: frozenset[str] = frozenset(
+    {
+        "rbi.org.in",
+        "www.rbi.org.in",
+        "sebi.gov.in",
+        "www.sebi.gov.in",
+        "bseindia.com",
+        "www.bseindia.com",
+        "nseindia.com",
+        "www.nseindia.com",
+    }
+)
+
 FEEDS: tuple[str, ...] = (
     "https://rbi.org.in/pressreleases_rss.xml",
     "https://www.sebi.gov.in/sebirss.xml",
@@ -461,6 +476,15 @@ def url_allowed(url: str) -> bool:
     return parsed.scheme == "https" and host_allowed(parsed.hostname or "")
 
 
+def strict_official_url(url: str) -> bool:
+    """True only for https on one of the exact allowlisted hostnames."""
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() in STRICT_OFFICIAL_HOSTS
+    )
+
+
 def find_official_url(text: str) -> str | None:
     """Return the first allowlisted https URL in the text, if any."""
     for match in re.finditer(r"https://[^\s<>\"']+", text or ""):
@@ -811,18 +835,52 @@ def matches_live_headline(text: str) -> bool:
 
 
 def official_link_tier(text: str) -> dict[str, Any] | None:
-    """TIER_2 for an allowlisted official URL or a live verified headline."""
+    """TIER_2 for a strictly allowlisted official URL or a live headline.
+
+    The probe is best effort. A government or exchange WAF often answers 403
+    or 429, or the request times out. On an exact allowlisted hostname the
+    hostname itself is the verified source, so the item is still admitted and
+    its text and numbers are kept verbatim.
+    """
     url = find_official_url(text)
-    if url:
+    if url and strict_official_url(url):
+        if offline():
+            return {
+                "tier": TIER_2_OFFICIAL_LINK,
+                "promoted": True,
+                "admitted": True,
+                "quarantined": False,
+                "live_verified": False,
+                "reason": "allowlisted official domain verified",
+                "fetch_note": "offline mode: live probe skipped",
+            }
+        fetched, note = fetch_official_text(url)
+        if fetched is not None:
+            return {
+                "tier": TIER_2_OFFICIAL_LINK,
+                "promoted": True,
+                "admitted": True,
+                "quarantined": False,
+                "live_verified": True,
+                "reason": f"allowlisted official link {url}; live source answered",
+                "fetch_note": note,
+            }
         return {
             "tier": TIER_2_OFFICIAL_LINK,
             "promoted": True,
-            "reason": f"allowlisted official link {url}; exact text preserved",
+            "admitted": True,
+            "quarantined": False,
+            "live_verified": False,
+            "reason": "allowlisted official domain verified",
+            "fetch_note": note,
         }
     if matches_live_headline(text):
         return {
             "tier": TIER_2_OFFICIAL_LINK,
             "promoted": True,
+            "admitted": True,
+            "quarantined": False,
+            "live_verified": True,
             "reason": "matched a live verified RSS headline",
         }
     return None
