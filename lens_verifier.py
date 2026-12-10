@@ -222,6 +222,68 @@ def _digit_boundary_ok(quote: str, haystack: str) -> bool:
     return True
 
 
+def _check_quote(
+    claim: dict[str, Any], doc: dict[str, Any]
+) -> tuple[str | None, str | None, str | None]:
+    """Return (clean_text, exact_quote, rejection_reason)."""
+    clean_text = normalize_text(unwrap_document(str(doc.get("clean_text") or "")))
+    exact_quote = normalize_text(str(claim.get("exact_quote") or ""))
+    if not exact_quote:
+        return None, None, "missing exact_quote"
+    if len(exact_quote) < MIN_QUOTE_CHARS:
+        return None, None, (
+            f"exact_quote is shorter than {MIN_QUOTE_CHARS} characters; "
+            "too ambiguous for a verbatim check"
+        )
+    if exact_quote not in clean_text:
+        return None, None, "exact_quote is not a verbatim substring of clean_text"
+    if not _digit_boundary_ok(exact_quote, clean_text):
+        return None, None, "exact_quote starts or ends inside a longer number"
+    return clean_text, exact_quote, None
+
+
+def _check_direction(claim_text: str, exact_quote: str) -> str | None:
+    """Reject a claim that swaps hike and cut. Returns a reason or None."""
+    claim_direction = direction_of(claim_text)
+    quote_direction = direction_of(exact_quote)
+    if claim_direction and quote_direction and not (claim_direction & quote_direction):
+        return (
+            "direction mismatch: claim says "
+            f"{'/'.join(sorted(claim_direction))} but quote says "
+            f"{'/'.join(sorted(quote_direction))}"
+        )
+    return None
+
+
+def _check_numbers(
+    claim: dict[str, Any],
+    claim_text: str,
+    exact_quote: str,
+    snapshot_numbers: Sequence[float],
+) -> str | None:
+    """Reject a claim with an unmatched number. Returns a reason or None."""
+    claim_tokens = number_tokens(claim_text)
+    cited = claim.get("cited_number")
+    if cited is not None:
+        try:
+            cited_value = float(cited)
+        except (TypeError, ValueError):
+            return f"cited_number '{cited}' is not numeric"
+        if not math.isfinite(cited_value):
+            return "cited_number is not a finite number"
+        claim_tokens.append((cited_value, "NONE"))
+    ref_tokens = number_tokens(exact_quote) + [
+        (float(v), "NONE") for v in snapshot_numbers
+    ]
+    for value, unit in claim_tokens:
+        if not any(_values_match(value, unit, ref, ref_unit) for ref, ref_unit in ref_tokens):
+            return (
+                f"number {value:g} in claim has no match within 1% "
+                "in exact_quote or live snapshot"
+            )
+    return None
+
+
 def verify_claim(
     claim: dict[str, Any],
     documents: dict[str, dict[str, Any]],
@@ -231,57 +293,21 @@ def verify_claim(
     doc_id = str(claim.get("doc_id") or "").strip()
     if not doc_id:
         return False, "missing doc_id"
-
     doc = documents.get(doc_id)
     if doc is None:
         return False, f"unknown doc_id '{doc_id}'"
     if doc.get("quarantined"):
         return False, f"doc_id '{doc_id}' is quarantined; claim not admitted"
-
-    # Verify against unwrapped clean text, never the spotlight-wrapped form.
-    clean_text = normalize_text(unwrap_document(str(doc.get("clean_text") or "")))
-    exact_quote = normalize_text(str(claim.get("exact_quote") or ""))
-    if not exact_quote:
-        return False, "missing exact_quote"
-    if len(exact_quote) < MIN_QUOTE_CHARS:
-        return False, (
-            f"exact_quote is shorter than {MIN_QUOTE_CHARS} characters; "
-            "too ambiguous for a verbatim check"
-        )
-    if exact_quote not in clean_text:
-        return False, "exact_quote is not a verbatim substring of clean_text"
-    if not _digit_boundary_ok(exact_quote, clean_text):
-        return False, "exact_quote starts or ends inside a longer number"
-
+    _clean, exact_quote, reason = _check_quote(claim, doc)
+    if reason:
+        return False, reason
     claim_text = str(claim.get("claim") or "")
-    claim_direction = direction_of(claim_text)
-    quote_direction = direction_of(exact_quote)
-    if claim_direction and quote_direction and not (claim_direction & quote_direction):
-        return False, (
-            "direction mismatch: claim says "
-            f"{'/'.join(sorted(claim_direction))} but quote says "
-            f"{'/'.join(sorted(quote_direction))}"
-        )
-
-    claim_tokens = number_tokens(claim_text)
-    cited = claim.get("cited_number")
-    if cited is not None:
-        try:
-            cited_value = float(cited)
-        except (TypeError, ValueError):
-            return False, f"cited_number '{cited}' is not numeric"
-        if not math.isfinite(cited_value):
-            return False, "cited_number is not a finite number"
-        claim_tokens.append((cited_value, "NONE"))
-
-    ref_tokens = number_tokens(exact_quote) + [(float(v), "NONE") for v in snapshot_numbers]
-    for value, unit in claim_tokens:
-        if not any(_values_match(value, unit, ref, ref_unit) for ref, ref_unit in ref_tokens):
-            return False, (
-                f"number {value:g} in claim has no match within 1% "
-                "in exact_quote or live snapshot"
-            )
-
+    reason = _check_direction(claim_text, exact_quote or "")
+    if reason:
+        return False, reason
+    reason = _check_numbers(claim, claim_text, exact_quote or "", snapshot_numbers)
+    if reason:
+        return False, reason
     return True, None
 
 

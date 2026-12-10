@@ -1,4 +1,4 @@
-# PharosLens Desk — Project Context
+# PharosLens Desk - Project Context
 
 Last updated: December 9, 2026.
 
@@ -15,7 +15,7 @@ suite, and a Cloud Run Dockerfile.
 
 - Remote: `https://github.com/redsentre/pharoslens_desk.git`
 - Branch: `main`
-- Latest commit: `e873e5b` — "Ship Phase 2 & 3: institutional desk prose, WCAG anti-vibecode UI, full test suite, Cloud Run Dockerfile"
+- Latest commit: `e873e5b` - "Ship Phase 2 & 3: institutional desk prose, WCAG anti-vibecode UI, full test suite, Cloud Run Dockerfile"
 - Earlier commits:
   - `4f82f4a` Normalize bps and percent, tighten doc_id safety
   - `d6c0f87` Harden guard and verifier, derive provider from keys
@@ -34,16 +34,16 @@ suite, and a Cloud Run Dockerfile.
 
 ## Modules
 
-- `server.py` — FastAPI app, routes `/`, `/health`, `/api/audit-item`, `/api/analyze`; `lifespan`; startup state renamed `STARTING`.
-- `agora_council.py` — multi-agent council (bull, bear, judge), `DESK_STYLE`, `_AI_FILLER`, `_clean_desk_prose`, `hinglish_receipt`, blocked-case council text.
-- `signal_wire.py` — market wire / feeds.
-- `ballast_risk.py` — risk engine.
-- `beacon_guard.py` — guard layer.
-- `lens_verifier.py` — verifier layer.
-- `layered_eval.py` — layered evaluation runner (`run`, `main`).
-- `ui/console.html` — single-file console in newsprint institutional style.
-- `Dockerfile` — explicit runtime copies, port 8080, healthcheck, CMD.
-- `README.md` — architecture, Cloud Run steps, tests, disclosures, desk prose, accessibility.
+- `server.py` - FastAPI app, routes `/`, `/static`, `/health`, `/api/audit-item`, `/api/analyze`, `/api/tts`; `lifespan`; startup state renamed `STARTING`.
+- `agora_council.py` - multi-agent council (bull, bear, judge), `DESK_STYLE`, `_AI_FILLER`, `_clean_desk_prose`, `hinglish_receipt`, blocked-case council text.
+- `signal_wire.py` - market wire / feeds.
+- `ballast_risk.py` - risk engine.
+- `beacon_guard.py` - guard layer.
+- `lens_verifier.py` - verifier layer.
+- `layered_eval.py` - layered evaluation runner (`run`, `main`).
+- `ui/index.html`, `ui/styles.css`, `ui/app.js` - split editorial desk with dark and light themes, four step walkthrough, architecture index and deterministic SVG charts.
+- `Dockerfile` - explicit runtime copies, port 8080, healthcheck, CMD.
+- `README.md` - architecture, Cloud Run steps, tests, disclosures, desk prose, accessibility.
 
 ## API Behavior
 

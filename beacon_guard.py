@@ -212,6 +212,34 @@ def wrap_spotlight(clean_text: str, doc_id: str, nonce_value: str | None = None)
     return f'<doc_{nonce_value} id="{safe_id}">\n{body}\n</doc_{nonce_value}>'
 
 
+def _guard_result(
+    doc_id: str,
+    cleaned: str,
+    flags: list[str],
+    changed: int,
+    truncated: bool,
+    original_length: int,
+) -> GuardResult:
+    """Build the guard result. Injection flags skip the spotlight wrapper."""
+    return GuardResult(
+        doc_id=doc_id,
+        clean_text=cleaned,
+        quarantined=bool(flags),
+        injection_flags=flags,
+        removed_invisible=changed,
+        spotlight_text=None if flags else wrap_spotlight(cleaned, doc_id),
+        blocked_message=(
+            f"BLOCKED: Hidden instruction detected in {doc_id} "
+            f"-- ignored; 0 claims admitted."
+            if flags
+            else None
+        ),
+        truncated=truncated,
+        original_length=original_length,
+        content_id=content_id_for(cleaned),
+    )
+
+
 def guard_item(doc_id: str, raw_text: str) -> GuardResult:
     """Scrub, detect, and spotlight one document.
 
@@ -221,38 +249,13 @@ def guard_item(doc_id: str, raw_text: str) -> GuardResult:
     raw = raw_text or ""
     original_length = len(raw)
     truncated = original_length > MAX_RAW_CHARS
-    raw = raw[:MAX_RAW_CHARS]
-
-    visible, changed = strip_invisible(raw)
+    visible, changed = strip_invisible(raw[:MAX_RAW_CHARS])
     cleaned = unicodedata.normalize("NFKC", visible)
-    flags = detect_injection(cleaned)
-
-    if flags:
-        return GuardResult(
-            doc_id=doc_id,
-            clean_text=cleaned,
-            quarantined=True,
-            injection_flags=flags,
-            removed_invisible=changed,
-            spotlight_text=None,
-            blocked_message=(
-                f"BLOCKED: Hidden instruction detected in {doc_id} "
-                f"-- ignored; 0 claims admitted."
-            ),
-            truncated=truncated,
-            original_length=original_length,
-            content_id=content_id_for(cleaned),
-        )
-
-    return GuardResult(
-        doc_id=doc_id,
-        clean_text=cleaned,
-        quarantined=False,
-        injection_flags=[],
-        removed_invisible=changed,
-        spotlight_text=wrap_spotlight(cleaned, doc_id),
-        blocked_message=None,
-        truncated=truncated,
-        original_length=original_length,
-        content_id=content_id_for(cleaned),
+    return _guard_result(
+        doc_id,
+        cleaned,
+        detect_injection(cleaned),
+        changed,
+        truncated,
+        original_length,
     )

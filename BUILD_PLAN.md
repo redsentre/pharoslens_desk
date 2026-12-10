@@ -1,4 +1,4 @@
-# PharosLens — Execution Plan
+# PharosLens - Execution Plan
 
 ## Phase 1: Round 1 Checkpoint (Target: Push & Submit Before 11:00 PM IST Tonight)
 - [ ] Create `README.md` with architecture summary, declared data sources (`yfinance`, `rbi.org.in/pressreleases_rss.xml`), LLM provider/model disclosures, AI coding assistant disclosure, and educational/paper-trading risk disclaimer.

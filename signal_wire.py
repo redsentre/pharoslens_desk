@@ -115,6 +115,11 @@ SCENARIOS: dict[str, dict[str, Any]] = {
     },
 }
 
+TIER_2_OFFICIAL_LINK = "TIER_2_OFFICIAL_LINK"
+
+# The only text allowed to use the labelled TIER_1_FIXTURE shortcut.
+FIXTURE_TEXT: str = SCENARIOS["real_rbi_hike"]["text"]
+
 # Deterministic fallback used only when both yfinance and the cache fail.
 FIXTURE_TICKERS: dict[str, dict[str, float]] = {
     "HDFCBANK.NS": {"price": 1682.40, "beta": 0.94, "volatility": 0.171, "momentum_20d": 0.031},
@@ -261,8 +266,64 @@ def _yf_download(yf: Any, tickers: Any) -> Any:
         return None
 
 
-def _fetch_yfinance() -> dict[str, Any] | None:
-    """Download 20-day history for the basket and the index. None on failure."""
+def _symbol_series(yf: Any, symbols: list[str]) -> dict[str, Any] | None:
+    """Close series for every symbol, retrying only the missing ones."""
+    raw = _yf_download(yf, symbols)
+    series: dict[str, Any] = {}
+    for symbol in symbols:
+        found = _close_frame(raw, symbol) if raw is not None and len(raw) else None
+        if found is None or len(found) < 21:
+            single = _yf_download(yf, symbol)
+            found = (
+                _close_frame(single, symbol)
+                if single is not None and len(single)
+                else None
+            )
+        if found is None or len(found) < 21:
+            logger.warning("yfinance has no usable history for %s", symbol)
+            return None
+        series[symbol] = found
+    return series
+
+
+def _ticker_row(
+    symbol: str, stock_series: Any, index_returns: Any, variance: float
+) -> dict[str, Any] | None:
+    """Price, momentum, volatility and beta for one stock."""
+    price = _safe_float(stock_series.iloc[-1])
+    momentum = _safe_float(stock_series.iloc[-1] / stock_series.iloc[-21] - 1)
+    returns = stock_series.pct_change().dropna()
+    volatility = _safe_float(returns.std() * math.sqrt(252))
+    aligned = returns.align(index_returns, join="inner")
+    beta = None
+    if len(aligned[0]) > 20:
+        beta = _safe_float(float(aligned[0].cov(aligned[1])) / variance)
+    if price is None or momentum is None or volatility is None:
+        return None
+    return {
+        "price": round(price, 2),
+        "beta": round(beta if beta is not None else 1.0, 3),
+        "volatility": round(volatility, 4),
+        "momentum_20d": round(momentum, 4),
+        "sector": SECTORS[symbol],
+    }
+
+
+def _index_row(index_series: Any) -> dict[str, Any] | None:
+    """Nifty price and 20-day momentum."""
+    price = _safe_float(index_series.iloc[-1])
+    momentum = _safe_float(index_series.iloc[-1] / index_series.iloc[-21] - 1)
+    if price is None or momentum is None:
+        return None
+    return {
+        "symbol": INDEX_SYMBOL,
+        "price": round(price, 2),
+        "momentum_20d": round(momentum, 4),
+    }
+
+
+def _yfinance_module() -> Any | None:
+    """Import yfinance with a private tz cache, or None when unavailable."""
     if offline():
         return None
     try:
@@ -272,70 +333,40 @@ def _fetch_yfinance() -> dict[str, Any] | None:
     except ImportError:  # pragma: no cover - dependency is declared
         logger.warning("yfinance is not installed; using fixture snapshot")
         return None
-
-    # A shared tz cache can be locked by another process; use a private one.
     try:
         yf.set_tz_cache_location(str(Path(tempfile.gettempdir()) / "pharoslens-yf"))
     except Exception:  # pragma: no cover - version specific
         pass
+    return yf
 
-    symbols = list(BASKET) + [INDEX_SYMBOL]
-    raw = _yf_download(yf, symbols)
 
-    # A partial batch is common on free data. Retry only the missing symbols.
-    series: dict[str, Any] = {}
-    for symbol in symbols:
-        found = _close_frame(raw, symbol) if raw is not None and len(raw) else None
-        if found is None or len(found) < 21:
-            single = _yf_download(yf, symbol)
-            found = _close_frame(single, symbol) if single is not None and len(single) else None
-        if found is None or len(found) < 21:
-            logger.warning("yfinance has no usable history for %s", symbol)
-            return None
-        series[symbol] = found
-
+def _fetch_yfinance() -> dict[str, Any] | None:
+    """Download 20-day history for the basket and the index. None on failure."""
+    yf = _yfinance_module()
+    if yf is None:
+        return None
+    series = _symbol_series(yf, list(BASKET) + [INDEX_SYMBOL])
+    if series is None:
+        return None
     index_series = series[INDEX_SYMBOL]
     index_returns = index_series.pct_change().dropna()
     variance = float(index_returns.var())
     if not math.isfinite(variance) or variance <= 0:
         return None
-
     tickers: dict[str, dict[str, Any]] = {}
     for symbol in BASKET:
-        stock_series = series[symbol]
-        price = _safe_float(stock_series.iloc[-1])
-        momentum = _safe_float(stock_series.iloc[-1] / stock_series.iloc[-21] - 1)
-        returns = stock_series.pct_change().dropna()
-        volatility = _safe_float(returns.std() * math.sqrt(252))
-        aligned = returns.align(index_returns, join="inner")
-        beta = None
-        if len(aligned[0]) > 20:
-            covariance = float(aligned[0].cov(aligned[1]))
-            beta = _safe_float(covariance / variance)
-        if price is None or momentum is None or volatility is None:
+        row = _ticker_row(symbol, series[symbol], index_returns, variance)
+        if row is None:
             return None
-        tickers[symbol] = {
-            "price": round(price, 2),
-            "beta": round(beta if beta is not None else 1.0, 3),
-            "volatility": round(volatility, 4),
-            "momentum_20d": round(momentum, 4),
-            "sector": SECTORS[symbol],
-        }
-
-    index_price = _safe_float(index_series.iloc[-1])
-    index_momentum = _safe_float(index_series.iloc[-1] / index_series.iloc[-21] - 1)
-    if index_price is None or index_momentum is None:
+        tickers[symbol] = row
+    index = _index_row(index_series)
+    if index is None:
         return None
-
     return {
         "as_of": _utc_now().isoformat(timespec="seconds"),
         "data_mode": "LIVE",
         "source": "yfinance",
-        "index": {
-            "symbol": INDEX_SYMBOL,
-            "price": round(index_price, 2),
-            "momentum_20d": round(index_momentum, 4),
-        },
+        "index": index,
         "tickers": tickers,
     }
 
@@ -510,63 +541,71 @@ def fetch_official_text(url: str) -> tuple[str | None, str]:
 # --------------------------------------------------------------------------
 
 
-def probe_feeds() -> dict[str, Any]:
-    """Probe every declared feed. Only HTTP 200 + valid XML is declared active."""
+def _feed_entries(text: str, url: str) -> tuple[list[str], str, str | None]:
+    """Parse a feed body. Returns (entries, status, dead_reason)."""
+    lowered = text.lower()
+    try:
+        import feedparser
+
+        parsed = feedparser.parse(text)
+        if not parsed.entries and "<rss" not in lowered and "<feed" not in lowered:
+            return [], "", "invalid XML"
+        entries = [
+            str(entry.get("title") or "") + " " + str(entry.get("summary") or "")
+            for entry in parsed.entries[:5]
+        ]
+        return entries, f"feedparser entries={len(parsed.entries)}", None
+    except ImportError:  # pragma: no cover
+        if "<rss" not in lowered and "<feed" not in lowered:
+            return [], "", "invalid XML"
+        return [], "unverified", None
+
+
+def _probe_one(url: str) -> tuple[dict[str, str] | None, str | None, list[str]]:
+    """Probe one feed. Returns (ok entry, dead reason, entry texts)."""
+    if offline():
+        return None, f"{url} (offline mode)", []
+    try:
+        with httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=False) as client:
+            response = client.get(url, headers={"User-Agent": "PharosLens/1.0"})
+    except httpx.HTTPError as exc:
+        return None, f"{url} ({type(exc).__name__})", []
+    if response.status_code != 200:
+        return None, f"{url} (HTTP {response.status_code})", []
+    text = response.content[:MAX_BYTES].decode(
+        response.encoding or "utf-8", errors="replace"
+    )
+    entries, status, dead = _feed_entries(text, url)
+    if dead:
+        return None, f"{url} ({dead})", []
     import beacon_guard
 
+    if beacon_guard.guard_item("wire", text).quarantined:
+        return None, f"{url} (injection flagged in feed)", []
+    return {"url": url, "status": status}, None, entries
+
+
+def probe_feeds() -> dict[str, Any]:
+    """Probe every declared feed. Only HTTP 200 + valid XML is declared active."""
     ok: list[dict[str, str]] = []
     dead: list[str] = []
     wire_signals: list[Signal] = []
-
     for url in FEEDS:
-        status = "unverified"
-        text: str | None = None
-        if offline():
-            dead.append(f"{url} (offline mode)")
+        entry, reason, entries = _probe_one(url)
+        if reason:
+            dead.append(reason)
             continue
-        try:
-            with httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=False) as client:
-                response = client.get(url, headers={"User-Agent": "PharosLens/1.0"})
-            if response.status_code != 200:
-                dead.append(f"{url} (HTTP {response.status_code})")
-                continue
-            text = response.content[:MAX_BYTES].decode(
-                response.encoding or "utf-8", errors="replace"
-            )
-            entries: list[str] = []
-            try:
-                import feedparser
-
-                parsed = feedparser.parse(text)
-                if not parsed.entries and "<rss" not in text.lower() and "<feed" not in text.lower():
-                    dead.append(f"{url} (invalid XML)")
-                    continue
-                entries = [
-                    str(entry.get("title") or "") + " " + str(entry.get("summary") or "")
-                    for entry in parsed.entries[:5]
-                ]
-                status = f"feedparser entries={len(parsed.entries)}"
-            except ImportError:  # pragma: no cover
-                if "<rss" not in text.lower() and "<feed" not in text.lower():
-                    dead.append(f"{url} (invalid XML)")
-                    continue
-            guarded = beacon_guard.guard_item("wire", text)
-            if guarded.quarantined:
-                dead.append(f"{url} (injection flagged in feed)")
-                continue
-            ok.append({"url": url, "status": status})
-            for entry in entries:
-                wire_signals.extend(extract_signals(entry))
-        except httpx.HTTPError as exc:
-            dead.append(f"{url} ({type(exc).__name__})")
-
+        ok.append(entry or {"url": url, "status": "unverified"})
+        for item in entries:
+            wire_signals.extend(extract_signals(item))
     STATE["feeds_ok"] = ok
     STATE["feeds_dead"] = dead
     STATE["wire_signals"] = [signal.as_dict() for signal in wire_signals]
-    if ok:
-        STATE["feed_status"] = f"LIVE ({len(ok)}/{len(FEEDS)} feeds verified)"
-    else:
-        STATE["feed_status"] = "UNAVAILABLE (cached fallback)"
+    STATE["feed_status"] = (
+        f"LIVE ({len(ok)}/{len(FEEDS)} feeds verified)"
+        if ok
+        else "UNAVAILABLE (cached fallback)"
+    )
     return {
         "feed_status": STATE["feed_status"],
         "verified": [item["url"] for item in ok],
@@ -595,41 +634,47 @@ def _first(pattern_list: Iterable[tuple[str, str]], text: str) -> str | None:
     return None
 
 
+def _sentence_signals(sentence: str) -> list[Signal]:
+    """Clause-scoped signals for one sentence."""
+    from lens_verifier import number_tokens
+
+    actor = _first(ACTOR_PATTERNS, sentence)
+    action = _first(ACTION_PATTERNS, sentence)
+    if actor is None or action is None:
+        return []
+    signals: list[Signal] = []
+    for clause in _clauses(sentence):
+        if not re.search(ACTOR_PATTERNS_DICT[actor], clause, re.IGNORECASE):
+            continue
+        tokens = number_tokens(clause)
+        if not tokens:
+            signals.append(Signal(actor, action, None, "", sentence))
+            continue
+        value, unit = tokens[0]
+        signals.append(
+            Signal(
+                actor=actor,
+                action=action,
+                value=value,
+                unit=unit,
+                sentence=sentence,
+                negated=bool(NEGATIONS.search(clause)),
+            )
+        )
+    return signals
+
+
 def extract_signals(text: str) -> list[Signal]:
     """Extract (actor, action, magnitude) from each sentence.
 
     Negation is clause-scoped: "RBI did not raise rates; it cut them by 25 bps"
     negates the hike in the first clause only.
     """
-    from lens_verifier import number_tokens
-
     signals: list[Signal] = []
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text or ""):
         sentence = sentence.strip()
-        if not sentence:
-            continue
-        actor = _first(ACTOR_PATTERNS, sentence)
-        action = _first(ACTION_PATTERNS, sentence)
-        if actor is None or action is None:
-            continue
-        for clause in _clauses(sentence):
-            if not re.search(ACTOR_PATTERNS_DICT[actor], clause, re.IGNORECASE):
-                continue
-            tokens = number_tokens(clause)
-            if not tokens:
-                signals.append(Signal(actor, action, None, "", sentence))
-                continue
-            value, unit = tokens[0]
-            signals.append(
-                Signal(
-                    actor=actor,
-                    action=action,
-                    value=value,
-                    unit=unit,
-                    sentence=sentence,
-                    negated=bool(NEGATIONS.search(clause)),
-                )
-            )
+        if sentence:
+            signals.extend(_sentence_signals(sentence))
     return signals
 
 
@@ -688,71 +733,45 @@ def _mismatch_message(signal: Signal, references: list[Signal]) -> str | None:
     return None
 
 
-def corroborate(
-    text: str,
-    tier_hint: str = "TIER_3_SOCIAL",
-    official_text: str | None = None,
-) -> dict[str, Any]:
-    """Decide the trust tier of one guarded text.
-
-    Promotion rules:
-      * ``TIER_1_FIXTURE`` is only used by the labelled demo preset.
-      * ``TIER_1_OFFICIAL`` needs an allowlisted URL in the text plus a live
-        fetch whose signals match actor + action + magnitude.
-      * ``VERIFIED_CORROBORATED`` needs two independent active wire items.
-      * Everything else stays ``TIER_3_SOCIAL`` and is quarantined.
-    """
-    signals = extract_signals(text)
-    result: dict[str, Any] = {
-        "tier": "TIER_3_SOCIAL",
-        "promoted": False,
-        "reason": "uncorroborated social item; no Tier-1 or wire match",
-        "mismatch": None,
-        "signals": [signal.as_dict() for signal in signals],
-        "official_url": find_official_url(text),
-    }
-
-    if tier_hint == "TIER_1_FIXTURE":
-        result.update(
-            tier="TIER_1_FIXTURE",
-            promoted=True,
-            reason="labelled demo preset (TIER_1_FIXTURE), not a live source",
-        )
-        return result
-
-    if not signals:
-        result["reason"] = "no actor + action + magnitude signal found"
-        return result
-
-    official_url = result["official_url"]
-    fetched = official_text
+def _try_official(
+    result: dict[str, Any],
+    signals: list[Signal],
+    official_url: str | None,
+    fetched: str | None,
+) -> bool:
+    """Promote on an allowlisted official match. True when the result is final."""
     if official_url and fetched is None:
         fetched, note = fetch_official_text(official_url)
         result["fetch_note"] = note
-    if fetched:
-        official_signals = extract_signals(fetched)
-        if any(_corroborated(signal, official_signals) for signal in signals):
-            result.update(
-                tier="TIER_1_OFFICIAL",
-                promoted=True,
-                reason=f"matched official source {official_url}",
-            )
-            return result
-        mismatch = next(
-            (
-                message
-                for message in (
-                    _mismatch_message(signal, official_signals) for signal in signals
-                )
-                if message
-            ),
-            None,
+    if not fetched:
+        return False
+    official_signals = extract_signals(fetched)
+    if any(_corroborated(signal, official_signals) for signal in signals):
+        result.update(
+            tier="TIER_1_OFFICIAL",
+            promoted=True,
+            reason=f"matched official source {official_url}",
         )
-        if mismatch:
-            result["mismatch"] = mismatch
-            result["reason"] = mismatch
-            return result
+        return True
+    mismatch = next(
+        (
+            message
+            for message in (
+                _mismatch_message(signal, official_signals) for signal in signals
+            )
+            if message
+        ),
+        None,
+    )
+    if mismatch:
+        result["mismatch"] = mismatch
+        result["reason"] = mismatch
+        return True
+    return False
 
+
+def _try_wire(result: dict[str, Any], signals: list[Signal]) -> bool:
+    """Promote on two independent active wire entries. True when final."""
     wire = [Signal(**item) for item in STATE.get("wire_signals", [])]
     matched = [signal for signal in signals if _corroborated(signal, wire)]
     if len(matched) >= 1 and len({signal.actor for signal in matched}) >= 1:
@@ -765,8 +784,83 @@ def corroborate(
                 promoted=True,
                 reason=f"matched {len(wire)} active wire entries",
             )
-            return result
+            return True
+    return False
 
+
+def _normalise(text: str) -> str:
+    """Lowercase text with single spaces, for headline comparison."""
+    return re.sub(r"\s+", " ", (text or "")).strip().lower()
+
+
+def is_fixture_text(text: str) -> bool:
+    """True only when the text is exactly the Test A preset string."""
+    return (text or "").strip() == FIXTURE_TEXT.strip()
+
+
+def matches_live_headline(text: str) -> bool:
+    """True when the text carries a headline from a verified live feed."""
+    probe = _normalise(text)
+    if not probe:
+        return False
+    for item in STATE.get("wire_signals", []):
+        sentence = _normalise(str(item.get("sentence") or ""))
+        if len(sentence) >= 24 and (sentence in probe or probe in sentence):
+            return True
+    return False
+
+
+def official_link_tier(text: str) -> dict[str, Any] | None:
+    """TIER_2 for an allowlisted official URL or a live verified headline."""
+    url = find_official_url(text)
+    if url:
+        return {
+            "tier": TIER_2_OFFICIAL_LINK,
+            "promoted": True,
+            "reason": f"allowlisted official link {url}; exact text preserved",
+        }
+    if matches_live_headline(text):
+        return {
+            "tier": TIER_2_OFFICIAL_LINK,
+            "promoted": True,
+            "reason": "matched a live verified RSS headline",
+        }
+    return None
+
+
+def corroborate(
+    text: str,
+    tier_hint: str = "TIER_3_SOCIAL",
+    official_text: str | None = None,
+) -> dict[str, Any]:
+    """Decide the trust tier of one guarded text (fixture, official or wire)."""
+    signals = extract_signals(text)
+    result: dict[str, Any] = {
+        "tier": "TIER_3_SOCIAL",
+        "promoted": False,
+        "reason": "uncorroborated social item; no Tier-1 or wire match",
+        "mismatch": None,
+        "signals": [signal.as_dict() for signal in signals],
+        "official_url": find_official_url(text),
+    }
+    if tier_hint == "TIER_1_FIXTURE" and is_fixture_text(text):
+        result.update(
+            tier="TIER_1_FIXTURE",
+            promoted=True,
+            reason="exact Test A preset (TIER_1_FIXTURE), not a live source",
+        )
+        return result
+    link_tier = official_link_tier(text)
+    if link_tier is not None:
+        result.update(link_tier)
+        return result
+    if not signals:
+        result["reason"] = "no actor + action + magnitude signal found"
+        return result
+    if _try_official(result, signals, result["official_url"], official_text):
+        return result
+    if _try_wire(result, signals):
+        return result
     result["reason"] = "no official or two-wire match; stays TIER_3_SOCIAL"
     return result
 
@@ -781,6 +875,8 @@ def tier_cap_points(tier: str) -> int:
     if tier == "TIER_1_OFFICIAL":
         return 20
     if tier == "TIER_1_FIXTURE":
+        return 20
+    if tier == TIER_2_OFFICIAL_LINK:
         return 20
     if tier == "VERIFIED_CORROBORATED":
         return 10

@@ -13,6 +13,7 @@ Design rules:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -160,23 +161,25 @@ def _sentences(text: str) -> list[str]:
     ]
 
 
+def normalised_text(documents: dict[str, dict[str, Any]]) -> str:
+    """Whitespace-normalised admitted text, in stable doc_id order."""
+    parts = [
+        " ".join(str(doc.get("clean_text") or "").split())
+        for doc_id, doc in sorted(documents.items())
+        if not doc.get("quarantined")
+    ]
+    return " ".join(part for part in parts if part)
+
+
 def admitted_hash(
     documents: dict[str, dict[str, Any]], snapshot: dict[str, Any]
 ) -> str:
-    """sha256(sorted admitted sentences + frozen snapshot hash + doc ids)."""
-    admitted_ids = sorted(
-        doc_id for doc_id, doc in documents.items() if not doc.get("quarantined")
-    )
-    sentences: list[str] = []
-    for doc_id in admitted_ids:
-        sentences.extend(_sentences(str(documents[doc_id].get("clean_text") or "")))
-    payload = "\n".join(
-        [
-            "documents:" + ",".join(admitted_ids),
-            *sorted(sentences),
-            "snapshot:" + signal_wire.snapshot_hash(snapshot),
-        ]
-    )
+    """sha256(normalised admitted text + "|" + frozen snapshot hash).
+
+    Every distinct admitted text produces a distinct key, so a 25 bps item
+    and a 50 bps item can never share a cached council result.
+    """
+    payload = normalised_text(documents) + "|" + signal_wire.snapshot_hash(snapshot)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -221,17 +224,86 @@ def base_rate(snapshot: dict[str, Any]) -> float:
     return round(max(BASE_FLOOR, min(BASE_CEILING, raw)), 2)
 
 
+POINTS_PER_BPS = 0.12
+POINTS_PER_PCT = 12.0
+
+_TICKER_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("HDFCBANK", r"\bhdfc\s*bank\b|\bhdfcbank\b"),
+    ("ICICIBANK", r"\bicici\s*bank\b|\bicicibank\b"),
+    ("TCS", r"\btcs\b|tata\s+consultancy"),
+    ("INFY", r"\binfy\b|infosys"),
+    ("RELIANCE", r"\breliance\b"),
+)
+
+
+def _signal_rank(signal: Any) -> tuple[int, float]:
+    """Rank a signal: basis points first, then percent, then a plain number."""
+    unit = str(getattr(signal, "unit", "") or "")
+    weight = 2 if unit == "BPS" else 1 if unit in {"PCT", "PP"} else 0
+    return weight, abs(float(getattr(signal, "value", 0.0) or 0.0))
+
+
+def _points_for(value: float, unit: str) -> float:
+    """Point size for one magnitude: 0.12 per bps and 12 per percent."""
+    if unit in {"PCT", "PP"}:
+        return value * POINTS_PER_PCT
+    return value * POINTS_PER_BPS
+
+
+def _mentioned_tickers(documents: dict[str, dict[str, Any]]) -> list[str]:
+    """Tickers named in the admitted text, in basket order."""
+    joined = normalised_text(documents)
+    return [
+        name
+        for name, pattern in _TICKER_PATTERNS
+        if re.search(pattern, joined, re.IGNORECASE)
+    ]
+
+
+def signal_facts(documents: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Largest admitted magnitude, its unit, actor and mentioned tickers."""
+    facts: dict[str, Any] = {
+        "value": None,
+        "unit": "",
+        "actor": "",
+        "action": "",
+        "points": 0.0,
+        "tickers": _mentioned_tickers(documents),
+    }
+    best: Any = None
+    for doc in documents.values():
+        if doc.get("quarantined"):
+            continue
+        for signal in signal_wire.extract_signals(str(doc.get("clean_text") or "")):
+            if signal.negated or signal.value is None:
+                continue
+            if best is None or _signal_rank(signal) > _signal_rank(best):
+                best = signal
+    if best is not None:
+        facts.update(
+            value=float(best.value),
+            unit=str(best.unit or ""),
+            actor=str(best.actor or ""),
+            action=str(best.action or ""),
+            points=_points_for(float(best.value), str(best.unit or "")),
+        )
+    return facts
+
+
 def tiered_split(
     direction: str, magnitude: float, tier: str
 ) -> tuple[float, int, str]:
-    """Return (uncapped adjustment, cap, note) from the tier and magnitude."""
+    """Return (adjustment, cap, note) from the tier and the point size.
+
+    A 25 bps move is worth 3.0 points and a 50 bps move is worth 6.0 points.
+    The tier cap still limits the final number.
+    """
     cap = signal_wire.tier_cap_points(tier)
     if cap == 0:
         return 0.0, 0, "no admitted Tier-1 or wire source; adjustment forced to 0"
     if direction == "flat":
         return 0.0, cap, "no directional corporate action; adjustment 0"
-    # A 25 bps move is worth 2.5 points; a 200 bps move saturates at the cap.
-    size = max(0.0, min(float(cap), 2.0 + abs(magnitude) / 25.0))
+    size = max(0.0, min(float(cap), abs(float(magnitude))))
     adjustment = size if direction == "up" else -size
     return round(adjustment, 2), cap, f"tier cap +/-{cap} points"
 
@@ -296,77 +368,78 @@ def _verified_doc_ids(accepted: list[dict[str, Any]]) -> list[str]:
 
 
 def _largest_magnitude(documents: dict[str, dict[str, Any]]) -> float:
-    magnitude = 0.0
-    for doc_id, doc in documents.items():
-        if doc.get("quarantined"):
-            continue
-        for signal in signal_wire.extract_signals(str(doc.get("clean_text") or "")):
-            if signal.value is not None and not signal.negated:
-                magnitude = max(magnitude, float(signal.value))
-    return magnitude
+    """Largest admitted magnitude in points, from the signal facts."""
+    return float(signal_facts(documents)["points"])
 
 
-def _council_text(
+def _blocked_judge(probability: float, base: float, tier: str) -> dict[str, Any]:
+    """Neutral Judge block for a blocked item."""
+    return {
+        "stance": "JUDGE",
+        "cited_adjustment": 0.0,
+        "probability": probability,
+        "thesis": (
+            f"No verified claim. Desk holds the four-week view at "
+            f"{probability:g}% (base {base:g}%) and leaves the book unchanged."
+        ),
+        "citations": [],
+        "tier": tier,
+    }
+
+
+def _blocked_debate(probability: float, base: float, tier: str) -> dict[str, Any]:
+    """Neutral deterministic debate for a blocked item."""
+    return {
+        "bull": {
+            "stance": "BULL",
+            "points": [
+                "No admitted claim, so the desk has no upside case to argue.",
+                "The item stayed out of every prompt and was not promoted.",
+                "Forecast and weights hold at the base case.",
+            ],
+            "citations": [],
+            "quote": "",
+        },
+        "bear": {
+            "stance": "BEAR",
+            "points": [
+                f"Base rate of {base:g}% is the whole view until a source verifies.",
+                "An unverified social item cannot move a number here.",
+                "The risk is a missed real catalyst, not a bad number.",
+            ],
+            "citations": [],
+            "quote": "",
+        },
+        "skeptic": {
+            "stance": "SKEPTIC",
+            "rebuttals": [
+                "Both sides have zero evidence, so the debate adds nothing.",
+                "The guard and the trust tier, not the model, closed this item.",
+                "Desk action: no trade and no change to the book.",
+            ],
+            "verdict": "No claim reached a prompt, so no side won.",
+        },
+        "judge": _blocked_judge(probability, base, tier),
+    }
+
+
+def _debate_labels(accepted: list[dict[str, Any]]) -> list[str]:
+    """First verified claim text, trimmed for the debate quote."""
+    if not accepted:
+        return [_ACTION_LABEL.get("hike", "policy action")]
+    return [str(accepted[0].get("claim") or "")[:160]]
+
+
+def _bull_bear_texts(
     accepted: list[dict[str, Any]],
+    doc_ids: list[str],
+    labels: list[str],
     direction: str,
     probability: float,
     base: float,
-    adjustment: float,
-    tier: str,
-    blocked: bool = False,
-) -> dict[str, Any]:
-    """Deterministic Bull, Bear, Skeptic and Judge output."""
-    doc_ids = _verified_doc_ids(accepted)
-    if blocked:
-        return {
-            "bull": {
-                "stance": "BULL",
-                "points": [
-                    "No admitted claim, so the desk has no upside case to argue.",
-                    "The item stayed out of every prompt and was not promoted.",
-                    "Forecast and weights hold at the base case.",
-                ],
-                "citations": [],
-                "quote": "",
-            },
-            "bear": {
-                "stance": "BEAR",
-                "points": [
-                    f"Base rate of {base:g}% is the whole view until a source verifies.",
-                    "An unverified social item cannot move a number here.",
-                    "The risk is a missed real catalyst, not a bad number.",
-                ],
-                "citations": [],
-                "quote": "",
-            },
-            "skeptic": {
-                "stance": "SKEPTIC",
-                "rebuttals": [
-                    "Both sides have zero evidence, so the debate adds nothing.",
-                    "The guard and the trust tier, not the model, closed this item.",
-                    "Desk action: no trade and no change to the book.",
-                ],
-                "verdict": "No claim reached a prompt, so no side won.",
-            },
-            "judge": {
-                "stance": "JUDGE",
-                "cited_adjustment": 0.0,
-                "probability": probability,
-                "thesis": (
-                    f"No verified claim. Desk holds the four-week view at "
-                    f"{probability:g}% (base {base:g}%) and leaves the book unchanged."
-                ),
-                "citations": [],
-                "tier": tier,
-            },
-        }
-    labels = [_ACTION_LABEL.get("hike", "policy action")]
-    if accepted:
-        first = accepted[0]
-        quote = str(first.get("claim") or "")
-        labels = [quote[:160]]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Deterministic Bull and Bear blocks."""
     direction_word = {"up": "higher", "down": "lower", "flat": "flat"}[direction]
-
     bull = {
         "stance": "BULL",
         "points": [
@@ -387,30 +460,103 @@ def _council_text(
         "citations": doc_ids,
         "quote": labels[0],
     }
-    skeptic = {
+    return bull, bear
+
+
+def _skeptic_text(tier: str) -> dict[str, Any]:
+    """Deterministic Skeptic block for admitted claims."""
+    return {
         "stance": "SKEPTIC",
         "rebuttals": [
             "Bull over-reads one policy line; the 1% band allows small drift.",
             "Bear ignores that every admitted point needs a verified doc_id.",
-            f"Tier used: {tier}; clamp limits the move to +/-"
+            f"Tier used: {tier}; clamp limits the move to +/"
             f"{signal_wire.tier_cap_points(tier)} points.",
         ],
         "verdict": "Both sides cite only verified claims; no fabricated number survives.",
     }
-    thesis = (
-        f"Verified {direction_word} evidence moves the four-week view to "
-        f"{probability:g}% from a {base:g}% base rate ({adjustment:+g} points, "
-        f"{tier})."
-    )
-    judge = {
+
+
+def _judge_text(
+    doc_ids: list[str],
+    direction: str,
+    probability: float,
+    base: float,
+    adjustment: float,
+    tier: str,
+    facts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Deterministic Judge thesis with the clamped numbers and input size."""
+    direction_word = {"up": "higher", "down": "lower", "flat": "flat"}[direction]
+    detail = ""
+    if facts and facts.get("value") is not None:
+        suffix = {"BPS": " bps", "PCT": "%", "PP": " pp"}.get(
+            str(facts.get("unit")), ""
+        )
+        actor = str(facts.get("actor") or "market")
+        action = str(facts.get("action") or "update")
+        detail = f" from the {actor} {action} of {facts['value']:g}{suffix}"
+    return {
         "stance": "JUDGE",
         "cited_adjustment": adjustment,
         "probability": probability,
-        "thesis": thesis,
+        "thesis": (
+            f"Verified {direction_word} evidence{detail} moves the four-week view "
+            f"to {probability:g}% from a {base:g}% base rate ({adjustment:+g} "
+            f"points, {tier})."
+        ),
         "citations": doc_ids,
         "tier": tier,
     }
-    return {"bull": bull, "bear": bear, "skeptic": skeptic, "judge": judge}
+
+
+def _council_text(
+    accepted: list[dict[str, Any]],
+    direction: str,
+    probability: float,
+    base: float,
+    adjustment: float,
+    tier: str,
+    blocked: bool = False,
+    facts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Deterministic Bull, Bear, Skeptic and Judge output."""
+    if blocked:
+        return _blocked_debate(probability, base, tier)
+    doc_ids = _verified_doc_ids(accepted)
+    bull, bear = _bull_bear_texts(
+        accepted, doc_ids, _debate_labels(accepted), direction, probability, base
+    )
+    return {
+        "bull": bull,
+        "bear": bear,
+        "skeptic": _skeptic_text(tier),
+        "judge": _judge_text(
+            doc_ids, direction, probability, base, adjustment, tier, facts
+        ),
+    }
+
+
+def _receipt_signal(
+    documents: dict[str, dict[str, Any]]
+) -> tuple[str, str, str]:
+    """First admitted signal as (actor, action, magnitude suffix)."""
+    actor = "Market"
+    action = "update"
+    magnitude = ""
+    for doc in documents.values():
+        if doc.get("quarantined"):
+            continue
+        signals = signal_wire.extract_signals(str(doc.get("clean_text") or ""))
+        if not signals:
+            continue
+        actor = signals[0].actor
+        action = signals[0].action
+        if signals[0].value is not None:
+            suffix = {"BPS": " bps", "PCT": "%"}.get(signals[0].unit, "")
+            magnitude = f" {signals[0].value:g}{suffix}"
+        break
+    return actor, action, magnitude
 
 
 def hinglish_receipt(
@@ -431,20 +577,7 @@ def hinglish_receipt(
             f"hi aage jaate hain. "
             + DISCLAIMER
         )
-    actor = "Market"
-    action = "update"
-    magnitude = ""
-    for doc in documents.values():
-        if doc.get("quarantined"):
-            continue
-        signals = signal_wire.extract_signals(str(doc.get("clean_text") or ""))
-        if signals:
-            actor = signals[0].actor
-            action = signals[0].action
-            if signals[0].value is not None:
-                suffix = {"BPS": " bps", "PCT": "%"}.get(signals[0].unit, "")
-                magnitude = f" {signals[0].value:g}{suffix}"
-            break
+    actor, action, magnitude = _receipt_signal(documents)
     hindi_action = _HINGLISH_ACTION.get(action, "market update diya")
     view = {"up": "upar", "down": "neeche", "flat": "flat"}[direction]
     return (
@@ -503,6 +636,85 @@ def _record_thinking(level: str, accepted: bool, status: str) -> None:
     }
 
 
+def _gemini_generate(
+    client: Any,
+    types_mod: Any,
+    use_model: str,
+    prompt: str,
+    max_tokens: int,
+) -> Any:
+    """One Gemini generation, retrying once without a rejected 400 field."""
+    level = _thinking_requested()
+
+    def call(use_thinking: bool, use_temp: bool) -> Any:
+        """Run one generation with the given optional fields."""
+        kwargs: dict[str, Any] = {
+            "response_mime_type": "application/json",
+            "max_output_tokens": max_tokens,
+            "temperature": 0.0 if (use_temp and _temperature_enabled()) else None,
+        }
+        if use_thinking and level:
+            kwargs["thinking_config"] = types_mod.ThinkingConfig(
+                thinking_level=str(level).upper()
+            )
+        config = types_mod.GenerateContentConfig(**kwargs)
+        return client.models.generate_content(
+            model=use_model, contents=prompt, config=config
+        )
+
+    use_thinking = bool(level)
+    use_temp = _temperature_enabled()
+    try:
+        response = call(use_thinking, use_temp)
+    except Exception as exc:
+        return _gemini_retry(exc, call, level, use_thinking, use_temp)
+    return _record_gemini_success(level, use_temp, response)
+
+
+def _record_gemini_success(level: str, use_temp: bool, response: Any) -> Any:
+    """Record accepted optional fields after a clean first attempt."""
+    if level:
+        _record_thinking(level, True, "ACCEPTED")
+    if use_temp:
+        _record_temperature(True, "ACCEPTED")
+    return response
+
+
+def _gemini_retry(
+    exc: Exception,
+    call: Any,
+    level: str,
+    use_thinking: bool,
+    use_temp: bool,
+) -> Any:
+    """Retry once without a rejected 400 field, or re-raise."""
+    if not _is_http_400(exc):
+        raise exc
+    text_lower = str(exc).lower()
+    if "thinking" in text_lower and use_thinking:
+        logger.warning("gemini thinking_config rejected (HTTP 400); retrying without it")
+        _record_thinking(level, False, "REJECTED_HTTP_400_RETRIED_WITHOUT")
+        if use_temp:
+            _record_temperature(True, "ACCEPTED_AFTER_THINKING_RETRY")
+        return call(False, use_temp)
+    if "temperature" in text_lower and use_temp:
+        logger.warning("gemini temperature rejected (HTTP 400); retrying without it")
+        _record_temperature(False, "REJECTED_HTTP_400_RETRIED_WITHOUT")
+        if level:
+            _record_thinking(level, True, "ACCEPTED_AFTER_TEMPERATURE_RETRY")
+        return call(use_thinking, False)
+    raise exc
+
+
+def _gemini_tokens(response: Any) -> dict[str, int]:
+    """Read token usage from a Gemini response."""
+    usage = getattr(response, "usage_metadata", None)
+    return {
+        "prompt_tokens": int(getattr(usage, "prompt_token_count", 0) or 0),
+        "completion_tokens": int(getattr(usage, "candidates_token_count", 0) or 0),
+    }
+
+
 def _gemini_json(
     prompt: str, max_tokens: int, model: str | None = None
 ) -> tuple[dict[str, Any] | None, dict[str, int]]:
@@ -522,65 +734,18 @@ def _gemini_json(
     except ImportError:
         return None, {}
     use_model = model or gemini_model()
-    level = _thinking_requested()
-    client = genai.Client(api_key=key)
-
-    def _call(use_thinking: bool, use_temp: bool) -> Any:
-        """Run one Gemini generation with the given optional fields."""
-        kwargs: dict[str, Any] = {
-            "response_mime_type": "application/json",
-            "max_output_tokens": max_tokens,
-            "temperature": 0.0 if (use_temp and _temperature_enabled()) else None,
-        }
-        if use_thinking and level:
-            kwargs["thinking_config"] = types.ThinkingConfig(
-                thinking_level=str(level).upper()
-            )
-        config = types.GenerateContentConfig(**kwargs)
-        return client.models.generate_content(
-            model=use_model, contents=prompt, config=config
-        )
-
     try:
-        use_thinking = bool(level)
-        use_temp = _temperature_enabled()
-        try:
-            response = _call(use_thinking, use_temp)
-            if level:
-                _record_thinking(level, True, "ACCEPTED")
-            if use_temp:
-                _record_temperature(True, "ACCEPTED")
-        except Exception as exc:
-            if not _is_http_400(exc):
-                raise
-            text_lower = str(exc).lower()
-            if "thinking" in text_lower and use_thinking:
-                logger.warning("gemini thinking_config rejected (HTTP 400); retrying without it")
-                _record_thinking(level, False, "REJECTED_HTTP_400_RETRIED_WITHOUT")
-                response = _call(False, use_temp)
-                if use_temp:
-                    _record_temperature(True, "ACCEPTED_AFTER_THINKING_RETRY")
-            elif "temperature" in text_lower and use_temp:
-                logger.warning("gemini temperature rejected (HTTP 400); retrying without it")
-                _record_temperature(False, "REJECTED_HTTP_400_RETRIED_WITHOUT")
-                if level:
-                    _record_thinking(level, True, "ACCEPTED_AFTER_TEMPERATURE_RETRY")
-                response = _call(use_thinking, False)
-            else:
-                raise
-        text = getattr(response, "text", "") or ""
-        usage = getattr(response, "usage_metadata", None)
-        tokens = {
-            "prompt_tokens": int(getattr(usage, "prompt_token_count", 0) or 0),
-            "completion_tokens": int(getattr(usage, "candidates_token_count", 0) or 0),
-        }
-        parsed = json.loads(text)
+        client = genai.Client(api_key=key)
+        response = _gemini_generate(client, types, use_model, prompt, max_tokens)
+        parsed = json.loads(getattr(response, "text", "") or "")
+        tokens = _gemini_tokens(response)
         _LAST_GEMINI_MODEL = use_model
         SETTINGS["model"] = use_model
         return parsed, tokens
     except Exception as exc:  # 400, 429, 5xx, timeout, bad JSON
         logger.warning("gemini call failed (%s): %s", use_model, type(exc).__name__)
         return None, {}
+
 
 def _groq_json(prompt: str, max_tokens: int) -> tuple[dict[str, Any] | None, dict[str, int]]:
     key = _groq_key()
@@ -687,37 +852,41 @@ def _add_usage(usage: dict[str, Any], tokens: dict[str, int]) -> None:
     usage["completion_tokens"] += int(tokens.get("completion_tokens", 0) or 0)
 
 
-async def gather_first_hop(
-    documents: dict[str, dict[str, Any]], snapshot: dict[str, Any]
-) -> dict[str, Any]:
-    """Run Hop 1 (parallel Bull + Bear) and Hop 2 (Skeptic), then Judge.
+LLM_CALL_TIMEOUT = 2.5
 
-    Hop 1 asks Bull and Bear for ``points`` plus candidate ``claims``.
-    Every candidate claim is verified in pure Python by
-    ``lens_verifier.verify_claims()``; a hallucinated claim never reaches
-    the Skeptic or the Judge. Hop 2 runs a Skeptic LLM call on the verified
-    Bull and Bear output, then passes Bull, Bear and Skeptic into the Judge.
-    Returns {} when offline, when no key is configured, or when every
-    document is quarantined.
+
+async def _timed_json_call(
+    prompt: str, max_tokens: int
+) -> tuple[dict[str, Any] | None, dict[str, int], str]:
+    """Run one JSON call in a thread with a strict per-call timeout.
+
+    A 429 already fails over once inside ``_json_call``; there is no slow
+    retry loop here, so an uncached run finishes inside the 2.5 s budget.
     """
-    if signal_wire.offline() or not (_gemini_key() or _groq_key()):
-        return {}
-    if not any(not doc.get("quarantined") for doc in documents.values()):
-        return {}
-    import asyncio
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_json_call, prompt, max_tokens),
+            timeout=LLM_CALL_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        logger.warning("llm call timed out at %.1fs", LLM_CALL_TIMEOUT)
+        return None, {}, "deterministic"
 
-    claim_shape = (
+
+async def _hop_bull_bear(
+    documents: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, int], str]:
+    """Hop 1: Bull and Bear run concurrently with a strict per-call timeout."""
+    shape = (
         ' Reply as JSON: {"points": ["..."], "citations": ["doc_id"], '
         '"claims": [{"doc_id": "...", "exact_quote": "...", '
         '"claim": "...", "cited_number": 25}]}. '
         "Extract candidate claims (actor, action, magnitude) from the admitted "
         "text. Quote verbatim. Never invent a number."
     )
-    bull_prompt = _prompt(documents, "Bull") + claim_shape
-    bear_prompt = _prompt(documents, "Bear") + claim_shape
     bull_result, bear_result = await asyncio.gather(
-        asyncio.to_thread(_json_call, bull_prompt, 500),
-        asyncio.to_thread(_json_call, bear_prompt, 500),
+        _timed_json_call(_prompt(documents, "Bull") + shape, 500),
+        _timed_json_call(_prompt(documents, "Bear") + shape, 500),
     )
     bull, bull_tokens, bull_provider = bull_result
     bear, bear_tokens, bear_provider = bear_result
@@ -725,12 +894,16 @@ async def gather_first_hop(
     _add_usage(usage, bull_tokens)
     _add_usage(usage, bear_tokens)
     provider = bull_provider if bull_provider != "deterministic" else bear_provider
+    return bull, bear, usage, provider
 
-    llm_accepted, llm_rejected = _verify_llm_claims(documents, snapshot, [bull, bear])
 
-    # Hop 2: Skeptic rebuts the verified Bull and Bear output.
-    verified_ids = _verified_doc_ids(llm_accepted)
-    skeptic_prompt = (
+def _skeptic_prompt(
+    bull: dict[str, Any] | None,
+    bear: dict[str, Any] | None,
+    verified_ids: list[str],
+) -> str:
+    """Prompt for the Skeptic hop over the verified Bull and Bear output."""
+    return (
         DESK_STYLE + "\n"
         "You are the Skeptic in a market reasoning council. "
         "Write direct rebuttals to the Bull and Bear arguments below. "
@@ -743,14 +916,16 @@ async def gather_first_hop(
         f"Verified claim doc_ids: {json.dumps(verified_ids)}. "
         "Never invent a number."
     )
-    skeptic, skeptic_tokens, skeptic_provider = await asyncio.to_thread(
-        _json_call, skeptic_prompt, 500
-    )
-    _add_usage(usage, skeptic_tokens)
-    if skeptic_provider != "deterministic":
-        provider = skeptic_provider
 
-    judge_prompt = (
+
+def _judge_prompt(
+    bull: dict[str, Any] | None,
+    bear: dict[str, Any] | None,
+    skeptic: dict[str, Any] | None,
+    verified_ids: list[str],
+) -> str:
+    """Prompt for the Judge hop over the full debate."""
+    return (
         DESK_STYLE + "\n"
         "You are the Judge in a market reasoning council. "
         "Form a thesis and a cited_adjustment from the debate below. "
@@ -763,13 +938,44 @@ async def gather_first_hop(
         f"Verified claim doc_ids: {json.dumps(verified_ids)}. "
         "Never invent a number."
     )
-    judge, judge_tokens, judge_provider = await asyncio.to_thread(
-        _json_call, judge_prompt, 600
+
+
+async def _hop_skeptic_judge(
+    bull: dict[str, Any] | None,
+    bear: dict[str, Any] | None,
+    llm_accepted: list[dict[str, Any]],
+    usage: dict[str, int],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Hop 2: Skeptic over verified output, then Judge. Mutates usage."""
+    verified_ids = _verified_doc_ids(llm_accepted)
+    skeptic, skeptic_tokens, _ = await _timed_json_call(
+        _skeptic_prompt(bull, bear, verified_ids), 500
+    )
+    _add_usage(usage, skeptic_tokens)
+    judge, judge_tokens, _ = await _timed_json_call(
+        _judge_prompt(bull, bear, skeptic, verified_ids), 600
     )
     _add_usage(usage, judge_tokens)
-    if judge_provider != "deterministic":
-        provider = judge_provider
+    return skeptic, judge
 
+
+async def gather_first_hop(
+    documents: dict[str, dict[str, Any]], snapshot: dict[str, Any]
+) -> dict[str, Any]:
+    """Run the Bull + Bear hop, the Skeptic hop, then the Judge hop.
+
+    Every candidate claim passes ``lens_verifier.verify_claims()`` first, so a
+    hallucinated claim never reaches the Skeptic or the Judge. Returns {} when
+    offline, when no key is configured, or when every document is quarantined.
+    """
+    if signal_wire.offline() or not (_gemini_key() or _groq_key()):
+        return {}
+    if not any(not doc.get("quarantined") for doc in documents.values()):
+        return {}
+
+    bull, bear, usage, provider = await _hop_bull_bear(documents)
+    llm_accepted, llm_rejected = _verify_llm_claims(documents, snapshot, [bull, bear])
+    skeptic, judge = await _hop_skeptic_judge(bull, bear, llm_accepted, usage)
     return {
         "bull": bull,
         "bear": bear,
@@ -853,6 +1059,351 @@ def smoke_test() -> dict[str, Any]:
     return settings_snapshot()
 
 
+def _cached_analysis(
+    digest: str, started: float, scenario_name: str | None
+) -> dict[str, Any] | None:
+    """Return a cached council result stamped with fresh latency, or None."""
+    cached = _CACHE.get(digest)
+    if cached is None:
+        return None
+    result = json.loads(json.dumps(cached))
+    result["cached"] = True
+    result["latency_ms"] = round((time.perf_counter() - started) * 1000, 2)
+    if scenario_name:
+        result["scenario"] = scenario_name
+    return result
+
+
+def _resolve_claims(
+    documents: dict[str, dict[str, Any]],
+    snapshot: dict[str, Any],
+    first_hop: dict[str, Any] | None,
+) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Pick deterministic claims, falling back to verified LLM claims."""
+    admitted = [
+        doc_id for doc_id, doc in documents.items() if not doc.get("quarantined")
+    ]
+    accepted, rejected = _evidence_claims(documents, snapshot) if admitted else ([], [])
+    if admitted and accepted:
+        return admitted, accepted, rejected
+    llm_accepted: list[dict[str, Any]] = []
+    if first_hop and isinstance(first_hop.get("llm_accepted"), list):
+        llm_accepted = [
+            item for item in first_hop["llm_accepted"] if isinstance(item, dict)
+        ]
+    if llm_accepted:
+        return admitted, llm_accepted, list(first_hop.get("llm_rejected") or [])
+    return admitted, accepted, rejected
+
+
+def _blocked_decision(
+    documents: dict[str, dict[str, Any]], base: float
+) -> dict[str, Any]:
+    """Neutral decision when no verified claim was admitted."""
+    tier = str(
+        (next(iter(documents.values()), {}) or {}).get("tier") or "TIER_3_SOCIAL"
+    )
+    return {
+        "blocked": True,
+        "tier": tier,
+        "adjustment": 0.0,
+        "cap": 0,
+        "note": "no verified claims admitted",
+        "probability": clamp_probability(base),
+        "direction": "flat",
+        "rate_direction": "flat",
+        "claims": [],
+        "tickers": [],
+    }
+
+
+def _effective_tier(documents: dict[str, dict[str, Any]]) -> str:
+    """Best tier across the admitted documents."""
+    tiers = {
+        str(doc.get("tier") or "TIER_3_SOCIAL")
+        for doc in documents.values()
+        if not doc.get("quarantined")
+    }
+    if "TIER_1_FIXTURE" in tiers:
+        return "TIER_1_FIXTURE"
+    if "TIER_1_OFFICIAL" in tiers:
+        return "TIER_1_OFFICIAL"
+    if signal_wire.TIER_2_OFFICIAL_LINK in tiers:
+        return signal_wire.TIER_2_OFFICIAL_LINK
+    return "VERIFIED_CORROBORATED"
+
+
+def _admitted_decision(
+    documents: dict[str, dict[str, Any]],
+    base: float,
+    accepted: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Direction, clamp and probability when claims were admitted."""
+    tier = _effective_tier(documents)
+    rate_direction = signal_wire.direction_for(
+        [
+            signal.as_dict()
+            for doc in documents.values()
+            if not doc.get("quarantined")
+            for signal in signal_wire.extract_signals(str(doc.get("clean_text") or ""))
+        ]
+    )
+    # A repo hike is a headwind for equities, so the market view flips.
+    direction = {"up": "down", "down": "up", "flat": "flat"}[rate_direction]
+    facts = signal_facts(documents)
+    adjustment, cap, note = tiered_split(direction, facts["points"], tier)
+    return {
+        "blocked": False,
+        "tier": tier,
+        "adjustment": adjustment,
+        "cap": cap,
+        "note": note,
+        "probability": clamp_probability(base + adjustment),
+        "direction": direction,
+        "rate_direction": rate_direction,
+        "claims": accepted,
+        "tickers": facts["tickers"],
+    }
+
+
+def _overlay_judge(
+    texts: dict[str, Any], payload: dict[str, Any], verified_ids: set[str]
+) -> None:
+    """Use the Judge thesis only when it cites a verified doc_id."""
+    thesis = _clean_desk_prose(str(payload.get("thesis") or ""))
+    if not thesis:
+        return
+    cited = payload.get("citations") or []
+    cites_verified = (
+        any(str(doc_id) in verified_ids for doc_id in cited) if cited else True
+    )
+    if cites_verified or any(doc_id in thesis for doc_id in verified_ids):
+        texts["judge"]["thesis"] = thesis[:400]
+
+
+def _apply_first_hop(
+    texts: dict[str, Any],
+    claims: list[dict[str, Any]],
+    first_hop: dict[str, Any],
+    usage: dict[str, int],
+) -> str:
+    """Overlay verified 2-hop debate text. Returns the provider name."""
+    provider = "deterministic"
+    verified_ids = set(_verified_doc_ids(claims))
+    for side in ("bull", "bear"):
+        payload = first_hop.get(side) or {}
+        points = _clean_points(payload)
+        citations = [
+            str(doc_id)
+            for doc_id in payload.get("citations", [])
+            if str(doc_id) in verified_ids
+        ]
+        if points and citations:
+            texts[side]["points"] = points
+            texts[side]["citations"] = citations
+    skeptic_text = _clean_points(first_hop.get("skeptic") or {}, "rebuttals")
+    if skeptic_text:
+        texts["skeptic"]["rebuttals"] = skeptic_text[:4]
+    _overlay_judge(texts, first_hop.get("judge") or {}, verified_ids)
+    hop_usage = first_hop.get("usage") or {}
+    usage["prompt_tokens"] += int(hop_usage.get("prompt_tokens", 0) or 0)
+    usage["completion_tokens"] += int(hop_usage.get("completion_tokens", 0) or 0)
+    if first_hop.get("provider") not in (None, "deterministic"):
+        provider = str(first_hop["provider"])
+    return provider
+
+
+def _apply_live_judge(
+    documents: dict[str, dict[str, Any]],
+    claims: list[dict[str, Any]],
+    texts: dict[str, Any],
+    blocked: bool,
+    usage: dict[str, int],
+) -> str:
+    """Optional live Judge thesis. Returns the provider or deterministic."""
+    if blocked or route()[0] == "deterministic":
+        return "deterministic"
+    cited = ", ".join(_verified_doc_ids(claims)) or "none"
+    parsed, tokens, provider_used = _json_call(
+        _prompt(documents, "Judge")
+        + f" Verified doc_ids: {cited}. Return JSON with keys thesis and cited_adjustment.",
+        600,
+    )
+    if parsed is None:
+        return "deterministic"
+    usage["prompt_tokens"] += int(tokens.get("prompt_tokens", 0) or 0)
+    usage["completion_tokens"] += int(tokens.get("completion_tokens", 0) or 0)
+    thesis = _clean_desk_prose(str(parsed.get("thesis") or ""))
+    if thesis and (
+        not cited
+        or cited in thesis
+        or any(doc_id in thesis for doc_id in _verified_doc_ids(claims))
+    ):
+        texts["judge"]["thesis"] = thesis[:400]
+    return provider_used
+
+
+def _finalize_texts(texts: dict[str, Any], receipt: str) -> str:
+    """Final guard: no dash character or filler word can reach the UI."""
+    for side in ("bull", "bear"):
+        texts[side]["points"] = [
+            _clean_desk_prose(str(point)) for point in texts[side]["points"]
+        ]
+    texts["skeptic"]["rebuttals"] = [
+        _clean_desk_prose(str(item)) for item in texts["skeptic"]["rebuttals"]
+    ]
+    texts["judge"]["thesis"] = _clean_desk_prose(str(texts["judge"]["thesis"]))
+    return _clean_desk_prose(receipt)
+
+
+def _result_payload(
+    scenario_name: str | None,
+    digest: str,
+    snapshot: dict[str, Any],
+    admitted: list[str],
+    decision: dict[str, Any],
+    rejected: list[dict[str, Any]],
+    texts: dict[str, Any],
+    receipt: str,
+    usage: dict[str, Any],
+    provider: str,
+    model: str,
+    started: float,
+) -> dict[str, Any]:
+    """Assemble the public council result."""
+    payload = {
+        "scenario": scenario_name,
+        "cached": False,
+        **_result_identity(decision, digest, snapshot, admitted),
+        "tier": decision["tier"],
+        "direction": decision["direction"],
+        "rate_direction": decision["rate_direction"],
+        "base_rate": decision["base"],
+        "cited_adjustment": decision["adjustment"],
+        "adjustment_cap": decision["cap"],
+        "adjustment_note": decision["note"],
+        "probability": decision["probability"],
+        "verified_claims": decision["claims"],
+        "rejected_claims": rejected,
+        "debate": texts,
+        "receipt": receipt,
+        **_result_runtime(usage, provider, model, started),
+    }
+    return payload
+
+
+def _result_identity(
+    decision: dict[str, Any],
+    digest: str,
+    snapshot: dict[str, Any],
+    admitted: list[str],
+) -> dict[str, Any]:
+    """Blocked flag, hashes and admitted ids of a council result."""
+    return {
+        "blocked": decision["blocked"],
+        "blocked_message": (
+            "BLOCKED: no verified claim admitted -- quarantined text never reached a prompt."
+            if decision["blocked"]
+            else None
+        ),
+        "admitted_hash": digest,
+        "snapshot_hash": signal_wire.snapshot_hash(snapshot),
+        "admitted_doc_ids": sorted(admitted),
+        "mentioned_tickers": decision.get("tickers") or [],
+    }
+
+
+def _result_runtime(
+    usage: dict[str, Any], provider: str, model: str, started: float
+) -> dict[str, Any]:
+    """Usage, provider, model, latency and timestamp fields."""
+    return {
+        "usage": usage,
+        "provider": provider,
+        "model": model,
+        "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+        "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "disclaimer": DISCLAIMER,
+    }
+
+
+def _run_council(
+    documents: dict[str, dict[str, Any]],
+    decision: dict[str, Any],
+    first_hop: dict[str, Any] | None,
+    allow_llm: bool,
+) -> tuple[dict[str, Any], str, dict[str, Any], str, str]:
+    """Debate text, receipt, usage, provider and model for one council run."""
+    texts, receipt = _debate_and_receipt(documents, decision)
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    provider = "deterministic"
+    model = "no-llm-fallback"
+    if first_hop and decision["claims"]:
+        provider = _apply_first_hop(texts, decision["claims"], first_hop, usage)
+        if provider != "deterministic":
+            model = _model_for_provider(provider)
+    if allow_llm and decision["claims"]:
+        live = _apply_live_judge(
+            documents, decision["claims"], texts, decision["blocked"], usage
+        )
+        if live != "deterministic":
+            provider, model = live, _model_for_provider(live)
+    receipt = _finalize_texts(texts, receipt)
+    return texts, receipt, _usage_summary(usage), provider, model
+
+
+def _debate_and_receipt(
+    documents: dict[str, dict[str, Any]], decision: dict[str, Any]
+) -> tuple[dict[str, Any], str]:
+    """Deterministic debate blocks and Hinglish receipt for a decision."""
+    facts = signal_facts(documents)
+    texts = _council_text(
+        decision["claims"],
+        decision["direction"],
+        decision["probability"],
+        decision["base"],
+        decision["adjustment"],
+        decision["tier"],
+        decision["blocked"],
+        facts,
+    )
+    receipt = hinglish_receipt(
+        documents,
+        decision["direction"],
+        decision["probability"],
+        decision["base"],
+        decision["adjustment"],
+        decision["tier"],
+        decision["blocked"],
+    )
+    return texts, receipt
+
+
+def _usage_summary(usage: dict[str, int]) -> dict[str, Any]:
+    """Totals and USD cost for one council run."""
+    usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    cost = (
+        usage["prompt_tokens"] / 1_000_000 * COST_PROMPT_PER_M
+        + usage["completion_tokens"] / 1_000_000 * COST_COMPLETION_PER_M
+    )
+    return {**usage, "cost_usd": round(cost, 6)}
+
+
+def _decide(
+    documents: dict[str, dict[str, Any]],
+    base: float,
+    accepted: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Pick the blocked or admitted decision and attach the base rate."""
+    decision = (
+        _admitted_decision(documents, base, accepted)
+        if accepted
+        else _blocked_decision(documents, base)
+    )
+    decision["base"] = base
+    return decision
+
+
 def analyze_item(
     documents: dict[str, dict[str, Any]],
     snapshot: dict[str, Any],
@@ -863,184 +1414,32 @@ def analyze_item(
     """Analyze admitted documents. Deterministic and cached by default."""
     started = time.perf_counter()
     digest = admitted_hash(documents, snapshot)
-
-    cached = _CACHE.get(digest)
+    cached = _cached_analysis(digest, started, scenario_name)
     if cached is not None:
-        result = json.loads(json.dumps(cached))
-        result["cached"] = True
-        result["latency_ms"] = round((time.perf_counter() - started) * 1000, 2)
-        if scenario_name:
-            result["scenario"] = scenario_name
-        return result
-
-    admitted = [
-        doc_id for doc_id, doc in documents.items() if not doc.get("quarantined")
-    ]
+        return cached
     base = base_rate(snapshot)
-    accepted, rejected = _evidence_claims(documents, snapshot) if admitted else ([], [])
-
-    if not admitted or not accepted:
-        # Deterministic fallback extraction is used when offline or when no
-        # API keys are configured. The LLM Hop 1 candidates are verified
-        # through lens_verifier in gather_first_hop and only kept when the
-        # deterministic path found nothing.
-        llm_accepted: list[dict[str, Any]] = []
-        if first_hop and isinstance(first_hop.get("llm_accepted"), list):
-            llm_accepted = [
-                item
-                for item in first_hop["llm_accepted"]
-                if isinstance(item, dict)
-            ]
-        if llm_accepted:
-            accepted = llm_accepted
-            rejected = list(first_hop.get("llm_rejected") or [])
-    if not accepted:
-        blocked = True
-        tier = str((next(iter(documents.values()), {}) or {}).get("tier") or "TIER_3_SOCIAL")
-        adjustment, cap, note = 0.0, 0, "no verified claims admitted"
-        probability = clamp_probability(base)
-        direction = "flat"
-        rate_direction = "flat"
-        claims: list[dict[str, Any]] = []
-    else:
-        blocked = False
-        tiers = {
-            str(doc.get("tier") or "TIER_3_SOCIAL")
-            for doc in documents.values()
-            if not doc.get("quarantined")
-        }
-        if "TIER_1_FIXTURE" in tiers:
-            tier = "TIER_1_FIXTURE"
-        elif "TIER_1_OFFICIAL" in tiers:
-            tier = "TIER_1_OFFICIAL"
-        else:
-            tier = "VERIFIED_CORROBORATED"
-        rate_direction = signal_wire.direction_for(
-            [
-                signal.as_dict()
-                for doc in documents.values()
-                if not doc.get("quarantined")
-                for signal in signal_wire.extract_signals(str(doc.get("clean_text") or ""))
-            ]
-        )
-        # A repo hike is a headwind for equities, so the market view flips.
-        direction = {"up": "down", "down": "up", "flat": "flat"}[rate_direction]
-        magnitude = _largest_magnitude(documents)
-        adjustment, cap, note = tiered_split(direction, magnitude, tier)
-        probability = clamp_probability(base + adjustment)
-        claims = accepted
-
-    texts = _council_text(
-        claims, direction, probability, base, adjustment, tier, blocked
+    admitted, accepted, rejected = _resolve_claims(documents, snapshot, first_hop)
+    decision = _decide(documents, base, accepted)
+    texts, receipt, usage, provider, model = _run_council(
+        documents, decision, first_hop, allow_llm
     )
-    receipt = hinglish_receipt(
-        documents, direction, probability, base, adjustment, tier, blocked
+    result = _result_payload(
+        scenario_name,
+        digest,
+        snapshot,
+        admitted,
+        decision,
+        rejected,
+        texts,
+        receipt,
+        usage,
+        provider,
+        model,
+        started,
     )
-
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    provider = "deterministic"
-    model = "no-llm-fallback"
-
-    # Apply the 2-hop Bull/Bear/Skeptic/Judge output, but only with verified citations.
-    if first_hop and claims:
-        verified_ids = set(_verified_doc_ids(claims))
-        for side in ("bull", "bear"):
-            payload = first_hop.get(side) or {}
-            points = _clean_points(payload)
-            citations = [
-                str(doc_id)
-                for doc_id in payload.get("citations", [])
-                if str(doc_id) in verified_ids
-            ]
-            if points and citations:
-                texts[side]["points"] = points
-                texts[side]["citations"] = citations
-        skeptic_payload = first_hop.get("skeptic") or {}
-        skeptic_text = _clean_points(skeptic_payload, "rebuttals")
-        if skeptic_text:
-            texts["skeptic"]["rebuttals"] = skeptic_text[:4]
-        judge_payload = first_hop.get("judge") or {}
-        judge_thesis = _clean_desk_prose(str(judge_payload.get("thesis") or ""))
-        if judge_thesis:
-            cited = judge_payload.get("citations") or []
-            cites_verified = any(str(doc_id) in verified_ids for doc_id in cited) if cited else True
-            if cites_verified or any(doc_id in judge_thesis for doc_id in verified_ids):
-                texts["judge"]["thesis"] = judge_thesis[:400]
-        hop_usage = first_hop.get("usage") or {}
-        usage["prompt_tokens"] += int(hop_usage.get("prompt_tokens", 0) or 0)
-        usage["completion_tokens"] += int(hop_usage.get("completion_tokens", 0) or 0)
-        if first_hop.get("provider") not in (None, "deterministic"):
-            provider = str(first_hop["provider"])
-            model = _model_for_provider(provider)
-
-    if allow_llm and not blocked and route()[0] != "deterministic":
-        cited = ", ".join(_verified_doc_ids(claims)) or "none"
-        parsed, tokens, provider_used = _json_call(
-            _prompt(documents, "Judge")
-            + f" Verified doc_ids: {cited}. Return JSON with keys thesis and cited_adjustment.",
-            600,
-        )
-        if parsed is not None:
-            provider = provider_used
-            model = _model_for_provider(provider)
-            usage["prompt_tokens"] += int(tokens.get("prompt_tokens", 0) or 0)
-            usage["completion_tokens"] += int(tokens.get("completion_tokens", 0) or 0)
-            thesis = _clean_desk_prose(str(parsed.get("thesis") or ""))
-            if thesis:
-                # Only accept a thesis that cites a verified doc_id.
-                if not cited or cited in thesis or any(d in thesis for d in _verified_doc_ids(claims)):
-                    texts["judge"]["thesis"] = thesis[:400]
-
-    # Final guard: no dash character or filler word can reach the UI.
-    for side in ("bull", "bear"):
-        texts[side]["points"] = [
-            _clean_desk_prose(str(point)) for point in texts[side]["points"]
-        ]
-    texts["skeptic"]["rebuttals"] = [
-        _clean_desk_prose(str(item)) for item in texts["skeptic"]["rebuttals"]
-    ]
-    texts["judge"]["thesis"] = _clean_desk_prose(str(texts["judge"]["thesis"]))
-    receipt = _clean_desk_prose(receipt)
-
-    usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
-    cost = (
-        usage["prompt_tokens"] / 1_000_000 * COST_PROMPT_PER_M
-        + usage["completion_tokens"] / 1_000_000 * COST_COMPLETION_PER_M
-    )
-
-    result = {
-        "scenario": scenario_name,
-        "cached": False,
-        "blocked": blocked,
-        "blocked_message": (
-            "BLOCKED: no verified claim admitted -- quarantined text never reached a prompt."
-            if blocked
-            else None
-        ),
-        "admitted_hash": digest,
-        "snapshot_hash": signal_wire.snapshot_hash(snapshot),
-        "admitted_doc_ids": sorted(admitted),
-        "tier": tier,
-        "direction": direction,
-        "rate_direction": rate_direction,
-        "base_rate": base,
-        "cited_adjustment": adjustment,
-        "adjustment_cap": cap,
-        "adjustment_note": note,
-        "probability": probability,
-        "verified_claims": claims,
-        "rejected_claims": rejected,
-        "debate": texts,
-        "receipt": receipt,
-        "usage": {**usage, "cost_usd": round(cost, 6)},
-        "provider": provider,
-        "model": model,
-        "latency_ms": round((time.perf_counter() - started) * 1000, 2),
-        "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "disclaimer": DISCLAIMER,
-    }
     _CACHE[digest] = result
     return json.loads(json.dumps(result))
+
 
 def cache_size() -> int:
     """Number of entries in the admitted-hash cache."""

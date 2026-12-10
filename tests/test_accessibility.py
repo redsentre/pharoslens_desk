@@ -1,4 +1,4 @@
-"""WCAG 2.1 AA checks on ui/console.html plus the visual and copy rules."""
+"""WCAG 2.1 AA and anti-vibecode checks on the split ui/ files."""
 
 from __future__ import annotations
 
@@ -6,25 +6,18 @@ import re
 from html.parser import HTMLParser
 from pathlib import Path
 
-CONSOLE = Path(__file__).resolve().parent.parent / "ui" / "console.html"
+ROOT = Path(__file__).resolve().parent.parent / "ui"
+INDEX = ROOT / "index.html"
+STYLES = ROOT / "styles.css"
+SCRIPT = ROOT / "app.js"
 
-FORBIDDEN_TEXT = (
-    "\u2014",  # em dash
-    "\u2013",  # en dash
-    "Inter",
-    "Geist",
-    "Space Grotesk",
-    "backdrop-filter",
-    "box-shadow",
-    "linear-gradient",
-    "radial-gradient",
-    "border-left",
-    "transform:",
-    "\U0001f600",  # emoji sample below
-)
+EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
+HOVER_TRANSFORM = re.compile(r"(?:^|[;\s])transform:")
 
 
 class _Collector(HTMLParser):
+    """Collect the accessibility facts the tests assert on."""
+
     def __init__(self) -> None:
         super().__init__()
         self.ids: set[str] = set()
@@ -35,7 +28,8 @@ class _Collector(HTMLParser):
         self.captions: int = 0
         self.scope_cols: int = 0
         self.live_regions: int = 0
-        self.headings: list[str] = []
+        self.styles: int = 0
+        self.scripts: int = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         data = {key: (value or "") for key, value in attrs}
@@ -55,133 +49,188 @@ class _Collector(HTMLParser):
             self.scope_cols += 1
         if data.get("aria-live") == "polite":
             self.live_regions += 1
+        if tag == "style":
+            self.styles += 1
+        if tag == "script" and not data.get("src"):
+            self.scripts += 1
 
 
-def _text() -> str:
-    return CONSOLE.read_text(encoding="utf-8")
+def _html() -> str:
+    return INDEX.read_text(encoding="utf-8")
 
 
-def _flatten() -> str:
-    return " ".join(_text().split())
+def _css() -> str:
+    return STYLES.read_text(encoding="utf-8")
 
 
-def test_console_exists_and_declares_language():
-    text = _text()
+def _js() -> str:
+    return SCRIPT.read_text(encoding="utf-8")
+
+
+def _parse() -> _Collector:
+    parser = _Collector()
+    parser.feed(_html())
+    return parser
+
+
+def test_split_files_exist_and_no_inline_code():
+    assert INDEX.is_file() and STYLES.is_file() and SCRIPT.is_file()
+    parser = _parse()
+    assert parser.styles == 0, "inline <style> found"
+    assert parser.scripts == 0, "inline <script> found"
+    assert 'href="/static/styles.css"' in _html()
+    assert 'src="/static/app.js"' in _html()
+
+
+def test_language_skip_link_and_landmarks():
+    text = _html()
     assert text.startswith("<!DOCTYPE html>")
-    assert '<html lang="en">' in text
-
-
-def test_skip_link_and_landmarks():
-    text = _text()
-    assert '<a href="#main-content" class="skip-link">Skip to main content</a>' in text
-    assert '<header role="banner">' in text
+    assert '<html lang="en"' in text
+    assert 'class="skip-link"' in text and "Skip to main content" in text
+    parser = _parse()
+    assert {"header", "nav", "main", "footer", "section"} <= parser.landmarks
+    assert 'role="banner"' in text
+    assert 'role="contentinfo"' in text
     assert '<main id="main-content"' in text
-    assert '<footer role="contentinfo">' in text
-    assert 'aria-label="Shock scenario presets"' in text
-    assert "aria-labelledby=" in text
 
 
 def test_every_label_points_at_a_real_control():
-    parser = _Collector()
-    parser.feed(_text())
-    assert parser.labels, "no <label> elements found"
+    parser = _parse()
+    assert parser.labels
     for target in parser.labels:
-        assert target, "a <label> has no for attribute"
+        assert target, "a label has no for attribute"
         assert target in parser.ids, f"label for={target} has no matching id"
 
 
 def test_every_button_has_an_accessible_name():
-    parser = _Collector()
-    parser.feed(_text())
+    parser = _parse()
     assert parser.buttons
     for button in parser.buttons:
-        name = button.get("aria-label", "") or button.get("title", "")
-        assert name, f"button without aria-label: {button}"
+        assert button.get("aria-label"), f"button without aria-label: {button}"
 
 
-def test_aria_live_alert_and_status_regions():
-    text = _text()
+def test_live_regions_alert_and_status():
+    text = _html()
     assert 'aria-live="polite"' in text
     assert 'role="alert"' in text
     assert 'role="status"' in text
+    assert _parse().live_regions >= 3
 
 
 def test_tables_have_captions_and_scoped_headers():
-    parser = _Collector()
-    parser.feed(_text())
+    parser = _parse()
     assert parser.tables >= 4
     assert parser.captions == parser.tables
     assert parser.scope_cols >= 15
 
 
-def test_institutional_palette_and_focus_ring():
-    text = _text()
-    assert "--paper: #f5f4f0" in text
-    assert "--panel: #ebe9e3" in text
-    assert "--ink: #141413" in text
-    assert "--rule: #c8c5bc" in text
-    assert "3px solid var(--focus)" in text or "3px solid #1d4ed8" in text
-    assert "--focus: #1d4ed8" in text
-    assert ":focus-visible" in text
-    assert "border-radius: 0" in text
+def test_dark_and_light_tokens():
+    css = _css()
+    for token in (
+        "--bg: #050505",
+        "--surface: #090c10",
+        "--surface-alt: #0f141c",
+        "--ink: #f2f1ed",
+        "--muted: #9a9aa1",
+        "--border: #1c1c1f",
+        '--accent: #2a2a2e',
+    ):
+        assert token in css, token
+    light = css.split('[data-theme="light"]')[1]
+    for token in (
+        "--bg: #f5f4f0",
+        "--surface: #ebe9e3",
+        "--surface-alt: #e2dfd7",
+        "--ink: #141413",
+        "--muted: #52525b",
+        "--border: #c8c5bc",
+    ):
+        assert token in light, token
+    assert 'data-theme="dark"' in _html()
 
 
-def test_typefaces_and_no_ai_default_fonts():
-    text = _text()
+def test_theme_toggle_is_keyboard_operable():
+    text = _html()
+    assert 'id="theme-toggle"' in text
+    assert 'aria-pressed="false"' in text
+    assert "theme-toggle" in _js()
+    assert "addEventListener" in _js()
+
+
+def test_four_step_walkthrough_strip_and_pinned_rail():
+    text = _html()
+    css = _css()
+    assert 'id="walkthrough"' in text
+    for step in ("01", "02", "03", "04"):
+        assert f'data-step="{step}"' in text
+    assert 'id="architecture"' not in text
+    assert 'class="rail"' in text
+    assert "grid-template-columns: 34% 66%" in css
+    assert "position: sticky" in css and "height: 100vh" in css
+    assert "horizon" in text and "#161d28" in text
+    js = _js()
+    assert "showStep" in js and "STEPS" in js
+
+
+def test_typefaces_and_focus_ring():
+    text = _html()
+    css = _css()
     assert "IBM+Plex+Sans" in text
     assert "JetBrains+Mono" in text
-    assert "system-ui, -apple-system, sans-serif" in text
-    assert "ui-monospace, monospace" in text
-    for banned in ("Inter", "Geist", "Space Grotesk"):
-        assert banned not in text
+    assert "system-ui, -apple-system, sans-serif" in css
+    assert "ui-monospace, monospace" in css
+    assert "3px solid var(--focus)" in css or "3px solid #3b82f6" in css
+    assert "--focus: #3b82f6" in css
+    assert ":focus-visible" in css
+    assert "border-radius: 0" in css
 
 
 def test_touch_targets_base_font_and_reduced_motion():
-    text = _text()
-    assert "min-height: 44px" in text
-    assert re.search(r"html\s*\{[^}]*font-size:\s*16px", text)
-    assert "prefers-reduced-motion" in text
-    assert "animation: none" in text
+    css = _css()
+    assert "min-height: 44px" in css
+    assert re.search(r"html\s*\{[^}]*font-size:\s*16px", css)
+    assert "prefers-reduced-motion" in css
+    assert "animation: none" in css
 
 
-def test_no_visual_ai_tells():
-    text = _text()
-    assert "background: #ffffff" not in text
-    assert "box-shadow" not in text
-    assert "backdrop-filter" not in text
-    assert "border-left" not in text
-    assert "background: linear-gradient" not in text
-    assert not re.search(r"(?:^|[;\s])transform:", text), "hover transform found"
-    assert "border-radius: 999px" not in text
+def test_no_forbidden_visual_tokens_anywhere():
+    for name, text in (("index", _html()), ("css", _css()), ("js", _js())):
+        assert "#ffffff" not in text.lower(), name
+        assert "box-shadow" not in text, name
+        assert "backdrop-filter" not in text, name
+        assert "linear-gradient" not in text and "radial-gradient" not in text, name
+        assert "border-left" not in text, name
+        assert not HOVER_TRANSFORM.search(text), name
+        assert "border-radius: 999" not in text, name
+        for size in re.findall(r"border-radius:\s*(\d+)px", text):
+            assert int(size) < 4, f"{name} radius {size}px"
+        for banned in ("Inter", "Geist", "Space Grotesk"):
+            assert banned not in text, f"{banned} in {name}"
 
 
-def test_no_emoji_or_em_dash_in_copy():
-    text = _text()
-    assert "\u2014" not in text
-    assert "\u2013" not in text
-    emoji = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
-    assert not emoji.search(text), "emoji found in console"
+def test_no_emoji_or_em_dash_anywhere():
+    for text in (_html(), _css(), _js()):
+        assert "\u2014" not in text
+        assert "\u2013" not in text
+        assert not EMOJI.search(text)
 
 
-def test_skeleton_loaders_exist():
-    text = _text()
+def test_skeleton_loaders_and_drift_chart():
+    text = _html()
     assert "skeleton-line" in text
-    assert "@keyframes skeleton-fade" in text
+    assert "@keyframes skeleton-fade" in _css()
     assert 'id="results-skeleton"' in text
+    assert 'id="drift-chart"' in text
+    assert "driftChart" in _js()
 
 
-def test_terms_and_privacy_in_footer():
-    flat = _flatten()
+def test_terms_privacy_and_disclaimer_in_footer():
+    flat = " ".join(_html().split())
     assert "Terms of Use" in flat
     assert "Privacy and Data Disclosure" in flat
+    assert "SEBI paper-trading disclaimer" in flat
     assert "Yahoo Finance" in flat
-    assert "RBI" in flat and "SEBI" in flat and "BSE" in flat and "NSE" in flat
-    assert "Gemini" in flat and "Groq" in flat
+    for name in ("RBI", "SEBI", "BSE", "NSE", "Gemini", "Groq", "Gnani"):
+        assert name in flat
     assert "paper trading" in flat.lower()
-
-
-def test_disclaimer_is_persistent():
-    flat = _flatten()
     assert "not SEBI-registered investment advice" in flat
-    assert "Paper trading" in flat
-    assert "simulation" in flat

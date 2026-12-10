@@ -29,7 +29,7 @@ def test_console_is_served_with_lang_and_skip_link():
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
     body = response.text
-    assert '<html lang="en">' in body
+    assert '<html lang="en"' in body
     assert 'href="#main-content"' in body
     assert "Skip to main content" in body
 
@@ -393,3 +393,138 @@ def test_gemini_cascade_429_failover(monkeypatch):
     assert seen == ["gemini-4-hydrogen", "gemini-3.8-flash"]
     assert agora_council.SETTINGS["model"] == "gemini-3.8-flash"
     assert agora_council._model_for_provider("gemini") == "gemini-3.8-flash"
+
+
+# ---------------------------------------------------------------------------
+# Split ui/, deterministic charts and Hinglish voice
+# ---------------------------------------------------------------------------
+
+from pathlib import Path
+
+import gnani_client
+import quant_charts
+
+UI_DIR = Path(__file__).resolve().parent.parent / "ui"
+
+
+def test_static_assets_are_mounted():
+    css = client.get("/static/styles.css")
+    js = client.get("/static/app.js")
+    assert css.status_code == 200 and "text/css" in css.headers["content-type"]
+    assert js.status_code == 200 and "javascript" in js.headers["content-type"]
+    assert "--bg: #050505" in css.text
+    assert "theme-toggle" in js.text
+
+
+def test_index_links_static_files_and_has_no_inline_code():
+    text = client.get("/").text
+    assert '/static/styles.css' in text
+    assert '/static/app.js' in text
+    assert "<style" not in text
+    assert "</script>" in text and '<script type="module" src="/static/app.js"></script>' in text
+
+
+def test_walkthrough_and_skyline_sections_present():
+    html = (UI_DIR / "index.html").read_text(encoding="utf-8")
+    css = (UI_DIR / "styles.css").read_text(encoding="utf-8")
+    assert html.count('data-step="') == 4
+    assert "how to use this desk" in html
+    assert 'id="architecture"' not in html
+    assert "arch-num" not in html
+    assert "pharoslens." in html and "launch attack lab" in html
+    assert html.count("horizon") >= 2
+    assert "#090c10" in html and "#0f141c" in html and "#161d28" in html
+    assert "#1f2937" in html
+    assert "grid-template-columns: 34% 66%" in css
+    assert "position: sticky" in css and "height: 100vh" in css
+    assert "grid-template-columns: repeat(4, minmax(0, 1fr))" in css
+    for column in ("Workbench", "Live feeds", "Legal and privacy", "Disclosures"):
+        assert column in html, column
+
+
+CUSTOM_50 = (
+    "Reserve Bank of India press release: the Monetary Policy Committee raised "
+    "the repo rate by 50 bps to 7.00% on 9 December 2026. "
+    "https://rbi.org.in/pressreleases_rss.xml"
+)
+
+
+def test_cache_hash_and_forecast_are_dynamic_by_input():
+    test_a = client.post("/api/analyze", json={"scenario": "real_rbi_hike"}).json()
+    custom = client.post(
+        "/api/analyze", json={"text": CUSTOM_50, "id": "custom-50"}
+    ).json()
+    assert custom["quarantined"] is False
+    assert custom["trust"]["tier"] == "TIER_2_OFFICIAL_LINK"
+    assert custom["documents"][0]["reaches_llm"] is True
+    assert "50 bps" in custom["input_preview"]
+    hash_a = test_a["analysis"]["admitted_hash"]
+    hash_custom = custom["analysis"]["admitted_hash"]
+    assert hash_a != hash_custom
+    assert round(test_a["forecast"]["diff_pp"], 2) == -3.0
+    assert round(custom["forecast"]["diff_pp"], 2) == -6.0
+    assert custom["receipt"] != test_a["receipt"]
+    assert "50 bps" in custom["receipt"]
+    assert "25 bps" in test_a["receipt"]
+    assert "50 bps" in custom["analysis"]["debate"]["judge"]["thesis"]
+    assert custom["charts"]["forecast_svg"] != test_a["charts"]["forecast_svg"]
+
+
+def test_analyze_returns_deterministic_svg_charts():
+    first = client.post("/api/analyze", json={"scenario": "real_rbi_hike"}).json()
+    second = client.post("/api/analyze", json={"scenario": "real_rbi_hike"}).json()
+    charts = first["charts"]
+    assert charts["forecast_svg"].startswith("<svg")
+    assert charts["portfolio_svg"].startswith("<svg")
+    assert "Final committed forecast" in charts["forecast_svg"]
+    assert "Tier clamp cap" in charts["forecast_svg"]
+    assert "25% cap" in charts["portfolio_svg"]
+    assert "10% stop" in charts["portfolio_svg"]
+    assert "Nifty Crash" in charts["portfolio_svg"]
+    assert charts == second["charts"], "charts must be deterministic"
+
+
+def test_quant_charts_are_pure_functions():
+    forward = quant_charts.build_forecast_waterfall_svg(58.08, -3.0, 20.0, 55.08)
+    again = quant_charts.build_forecast_waterfall_svg(58.08, -3.0, 20.0, 55.08)
+    assert forward == again
+    assert "55.08%" in forward
+    assert "\u2014" not in forward and "\u2013" not in forward
+
+
+def test_tts_falls_back_to_browser_offline():
+    gnani_client.clear_cache()
+    data = client.post("/api/tts", json={"scenario": "fake_fraud_rumour"}).json()
+    assert data["provider"] == "browser"
+    assert data["fallback"] is True
+    assert data["audio_base64"] is None
+    assert data["text"]
+    assert "verified" in data["text"]
+
+
+def test_tts_uses_cache_for_gnani_audio(monkeypatch):
+    gnani_client.clear_cache()
+    monkeypatch.setenv("GNANI_API_KEY", "test-key")
+    calls = []
+
+    def fake_remote(text):
+        calls.append(text)
+        return {"audio_base64": "AAAA", "mime": "audio/mpeg"}
+
+    monkeypatch.setattr(gnani_client, "_remote_tts", fake_remote)
+    first = client.post("/api/tts", json={"scenario": "real_rbi_hike"}).json()
+    second = client.post("/api/tts", json={"scenario": "real_rbi_hike"}).json()
+    assert first["provider"] == "gnani"
+    assert first["audio_base64"] == "AAAA"
+    assert first["cached"] is False
+    assert second["cached"] is True
+    assert len(calls) == 1, "second call must hit the cache"
+
+
+def test_health_reports_charts_and_voice():
+    caps = client.get("/health").json()["capabilities"]
+    assert caps["quant_charts"]["llm_involved"] is False
+    assert caps["quant_charts"]["server_rendered_svg"] is True
+    assert caps["gnani"]["timeout_seconds"] == 2.5
+    assert caps["ui"]["walkthrough_steps"] == 4
+    assert caps["ui"]["theme_default"] == "dark"

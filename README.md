@@ -52,8 +52,13 @@ signal_wire.py      5-stock yfinance snapshot, RSS probe, SSRF-safe fetch, tiers
 agora_council.py    admitted-hash cache, 2-hop debate, clamp, desk prose, receipt
 ballast_risk.py     capped paper portfolio and stress tests
 layered_eval.py     20-case adversarial benchmark (10 injection + 10 fabrication)
-server.py           FastAPI app: /, /health, /api/audit-item, /api/analyze
-ui/console.html     single-file WCAG 2.1 AA research terminal
+server.py           FastAPI app: /, /static, /health, /api/audit-item,
+                    /api/analyze, /api/tts
+quant_charts.py     deterministic SVG forecast waterfall and risk chart
+gnani_client.py     optional Gnani Hinglish voice with cache and fallback
+ui/index.html       semantic desk shell (no inline style or script)
+ui/styles.css       dark and light tokens, editorial layout, chart frames
+ui/app.js           theme, walkthrough, live fetch, charts, voice
 tests/              pytest suite (guard, verifier, pipeline, accessibility)
 scripts/smoke_test.py  end-to-end smoke test (34 checks)
 Dockerfile          python:3.11-slim image for Google Cloud Run
@@ -63,9 +68,19 @@ Dockerfile          python:3.11-slim image for Google Cloud Run
 
 ### `GET /`
 
-Serves `ui/console.html`, the accessible research terminal. No build step and
-no CDN for CSS or JavaScript. The only remote request is the Google Fonts
-stylesheet for IBM Plex Sans and JetBrains Mono, with system font fallbacks.
+Serves `ui/index.html`. The split assets load from `/static`: `styles.css` and
+`app.js`. No build step and no CDN for CSS or JavaScript. The only remote
+request is the Google Fonts stylesheet for IBM Plex Sans and JetBrains Mono,
+with system font fallbacks. The desk opens in obsidian dark and the rail
+toggle switches to warm paper light; the choice is stored in localStorage.
+
+On screens 1024 px and wider the page uses a pinned left rail at 34 percent
+and a scrolling stage at 66 percent. A monochrome skyline horizon sits at the
+bottom of the hero band and the footer. The stage holds a four column
+walkthrough strip, the attack lab, three SVG chart frames and a four column
+footer. The forecast waterfall and the portfolio risk chart are rendered by
+`quant_charts.py` on the server. The session drift ledger is drawn in
+`app.js` from each run in the session.
 
 ### `GET /health`
 
@@ -100,7 +115,7 @@ the disclaimer.
 ## Architecture
 
 ```
-client (ui/console.html)
+client (ui/app.js)
   -> POST /api/analyze
        -> beacon_guard.guard_item          scrub, flags, nonce spotlight
        -> signal_wire.corroborate          tier promotion or quarantine
@@ -219,7 +234,7 @@ Configured through `.env` (see `.env.example`):
 
 ## Accessibility
 
-`ui/console.html` targets WCAG 2.1 AA:
+`ui/index.html`, `ui/styles.css` and `ui/app.js` target WCAG 2.1 AA:
 
 - `lang="en"`, skip link, `<header role="banner">`, `<nav aria-label="...">`,
   `<main id="main-content">`, `<section aria-labelledby="...">` and
@@ -228,9 +243,11 @@ Configured through `.env` (see `.env.example`):
   button.
 - `aria-live="polite"` result and status regions, `role="alert"` on the
   quarantine banner, `role="status"` on the telemetry values.
-- Newsprint palette (`#141413` on `#f5f4f0`, about 15:1), 16px base font,
-  44px touch targets, a 3px `#1d4ed8` `:focus-visible` ring, and a
-  `prefers-reduced-motion` query that stops the skeleton shimmer.
+- Two themes: obsidian dark (`#f4f3ef` on `#09090b`, above 16:1) and warm
+  paper light (`#141413` on `#f5f4f0`, above 14:1). The toggle is a real
+  button with `aria-pressed`, so it works from the keyboard.
+- 16px base font, 44px touch targets, a 3px `#3b82f6` `:focus-visible` ring,
+  and a `prefers-reduced-motion` query that stops the skeleton shimmer.
 - Every table has a `<caption>` and `<th scope="col">` headers.
 
 `tests/test_accessibility.py` checks these rules, and also rejects em dashes,

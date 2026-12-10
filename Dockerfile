@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Explicit runtime files only. No tests, no venv, no local secrets.
 COPY beacon_guard.py lens_verifier.py signal_wire.py agora_council.py \
-     ballast_risk.py layered_eval.py server.py ./
+     ballast_risk.py layered_eval.py quant_charts.py gnani_client.py server.py ./
 COPY ui/ ./ui/
 COPY cache/ ./cache/
 
