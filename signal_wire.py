@@ -511,11 +511,12 @@ def _decoded_url_parts(url: str) -> str:
     """URL-decode the path, query and fragment of one URL.
 
     Uses :func:`urllib.parse.unquote_plus`, so ``+`` and ``%20`` both
-    become spaces. The parts are joined with spaces for the guard patterns.
+    become spaces. Separator runs ``-_./`` also become spaces. The parts
+    are joined with spaces for the guard patterns.
     """
     parsed = urlparse(url or "")
     parts = [
-        unquote_plus(part)
+        re.sub(r"[-_./]+", " ", unquote_plus(part))
         for part in (parsed.path, parsed.query, parsed.fragment)
         if part
     ]
