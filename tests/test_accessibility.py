@@ -201,11 +201,19 @@ def test_touch_targets_base_font_and_reduced_motion():
 def test_no_forbidden_visual_tokens_anywhere():
     for name, text in (("index", _html()), ("css", _css()), ("js", _js())):
         assert "#ffffff" not in text.lower(), name
-        assert "box-shadow" not in text, name
-        assert "backdrop-filter" not in text, name
         assert "linear-gradient" not in text and "radial-gradient" not in text, name
-        assert "border-left" not in text, name
         assert not HOVER_TRANSFORM.search(text), name
+        for edge in ("border-left", "border-right"):
+            for value in re.findall(edge + r":\s*([^;}]+)", text):
+                cleaned = value.strip()
+                assert cleaned in {"none", "0"} or cleaned.endswith(
+                    "var(--hairline)"
+                ), f"{edge} rule in {name}: {value}"
+        for shadow in re.findall(r"box-shadow:\s*([^;}]+)", text):
+            value = shadow.strip()
+            assert value == "var(--sheen)" or "inset" in value, (
+                f"outer shadow in {name}: {shadow}"
+            )
         assert "border-radius: 999" not in text, name
         for size in re.findall(r"border-radius:\s*(\d+)px", text):
             assert int(size) < 4, f"{name} radius {size}px"
@@ -218,6 +226,32 @@ def test_no_emoji_or_em_dash_anywhere():
         assert "\u2014" not in text
         assert "\u2013" not in text
         assert not EMOJI.search(text)
+
+
+def test_smoked_glass_surfaces_and_seamless_tables():
+    css = _css()
+    assert "backdrop-filter: blur(16px)" in css
+    assert "-webkit-backdrop-filter: blur(16px)" in css
+    assert "inset 0 1px 0 rgba(255, 255, 255, 0.14)" in css
+    assert "--glass: rgba(255, 255, 255, 0.028)" in css
+    assert "--glass-field: rgba(255, 255, 255, 0.035)" in css
+    assert "--header-tint: rgba(255, 255, 255, 0.035)" in css
+    assert "--row-hover: rgba(255, 255, 255, 0.025)" in css
+    assert "--hairline-strong: rgba(255, 255, 255, 0.12)" in css
+    assert "--hairline-soft: rgba(255, 255, 255, 0.06)" in css
+    assert "border-bottom: 1px solid var(--hairline-soft)" in css
+    assert "border-bottom: 1px solid var(--hairline-strong)" in css
+    light = css.split('[data-theme="light"]')[1].split("* {")[0]
+    assert "--glass: rgba(255, 255, 255, 0.65)" in light
+    assert "--hairline: rgba(20, 20, 19, 0.09)" in light
+    assert "#f3f2ee" in css
+    # Table cells keep no vertical rules and the header is never a solid white bar.
+    header_block = css.split("thead th {")[1].split("}")[0]
+    assert "background: var(--header-tint)" in header_block
+    assert "font-size: 11px" in header_block
+    assert "border-bottom: 1px solid var(--hairline-strong)" in header_block
+    for edge in ("border-left: none", "border-right: none"):
+        assert edge in css
 
 
 def test_skeleton_loaders_and_drift_chart():
