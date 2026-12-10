@@ -200,7 +200,7 @@
           <strong>Promotion rules, checked before any model call:</strong>
           <ul>
             <li>Every pasted item starts as <code>TIER_3_SOCIAL</code>. Client labels are ignored.</li>
-            <li>An allowlisted official link is admitted as <code>TIER_2_OFFICIAL_LINK</code>.</li>
+            <li>An allowlisted official link is fetched first. The page must carry the claim's actor, action and numbers, or the item is quarantined.</li>
             <li>An uncorroborated item is quarantined. Quarantined text never reaches a prompt.</li>
             <li>Every number must match its quote or the live snapshot within 1%. Direction must match too.</li>
           </ul>
@@ -211,9 +211,10 @@
           <textarea id="item-text" name="item-text" rows="6" aria-describedby="item-text-hint"
             spellcheck="false">Reserve Bank of India press release: the Monetary Policy Committee raised the repo rate by 25 bps to 6.75% on 9 December 2026. https://rbi.org.in/pressreleases_rss.xml</textarea>
           <p class="hint" id="item-text-hint">
-            Paste a headline, a filing extract or a forwarded message. Links to
-            rbi.org.in, sebi.gov.in, bseindia.com or nseindia.com are admitted as
-            official and keep your exact numbers.
+            Paste a headline, a filing extract or a forwarded message. A link to
+            rbi.org.in, sebi.gov.in, bseindia.com or nseindia.com is fetched and
+            checked. A plain headline with no link can still promote when it
+            matches cached official text.
           </p>
         </div>
 
@@ -248,6 +249,18 @@
           Ready. Pick a preset or paste your own item.
         </p>
         <p class="status-line" id="voice-status" role="status" aria-live="polite"></p>
+
+        <div class="field">
+          <label for="voice-lang">Voice language</label>
+          <select id="voice-lang">
+            <option value="hi-IN">Hindi (India), hi-IN</option>
+            <option value="en-IN">English (India), en-IN</option>
+          </select>
+          <p class="hint" id="voice-lang-hint">
+            The Hinglish receipt is filled by Python, never by the model. The
+            browser speaks it in the language you pick here.
+          </p>
+        </div>
 
         <div class="skeleton" id="results-skeleton" hidden>
           <p class="skeleton-label">Running guard, verifier, council and risk checks</p>
@@ -284,6 +297,28 @@
           </dl>
           <h3>Plain-language summary</h3>
           <p class="receipt" id="receipt-text" aria-live="polite">No analysis yet.</p>
+        </section>
+
+        <section id="stock-section" aria-labelledby="stock-heading">
+          <p class="section-label">Stock lens</p>
+          <h2 id="stock-heading">per-stock sentiment and beat-index odds</h2>
+          <div class="table-wrap">
+            <table id="stock-table">
+              <caption>Deterministic per-stock sentiment and the probability that each stock beats the Nifty over four weeks, clamped to 25 to 75 percent, with citations</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Stock</th>
+                  <th scope="col">Sector</th>
+                  <th scope="col">Sentiment</th>
+                  <th scope="col">Beat-index odds</th>
+                  <th scope="col">Citations</th>
+                </tr>
+              </thead>
+              <tbody id="stock-body">
+                <tr><td colspan="5">Run an analysis to fill this table.</td></tr>
+              </tbody>
+            </table>
+          </div>
         </section>
 
         <section id="charts-section" aria-labelledby="charts-heading">
@@ -485,7 +520,7 @@
             <li>SEBI circulars</li>
             <li>BSE and NSE market data</li>
             <li>Yahoo Finance through yfinance</li>
-            <li>Gemini, Groq and Gnani</li>
+            <li>Gemini and Groq, with browser speech</li>
           </ul>
         </section>
         <section class="footer-col" aria-labelledby="footer-legal">
@@ -504,7 +539,9 @@
             written to a database. Market prices come from Yahoo Finance.
             Official text comes from the RBI, SEBI, BSE and NSE feeds. When an
             API key is present, admitted text and market context go to the
-            Gemini or Groq inference API, and the Hinglish line may go to Gnani
+            Gemini or Groq inference API. The Hinglish line is assembled by
+            Python, and the browser speaks it locally. Optional Gnani audio is
+            used only when a Gnani key is set.
             for voice. With no key, deterministic code runs and no text leaves
             the server. Voice audio is cached by a hash of the text only.
           </p>

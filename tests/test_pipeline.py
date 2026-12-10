@@ -135,10 +135,13 @@ def test_analyze_poisoned_doc_never_reaches_model():
     assert data["forecast"]["diff_pp"] == 0.0
 
 
+UNCORROBORATED = "The RBI raised the repo rate by 75 bps to 7.25% yesterday."
+
+
 def test_custom_paste_is_never_admitted_by_label_alone():
     data = client.post(
         "/api/analyze",
-        json={"text": CLEAN, "id": "custom-1"},
+        json={"text": UNCORROBORATED, "id": "custom-1"},
     ).json()
     assert data["quarantined"] is True
     assert data["trust"]["tier"] == "TIER_3_SOCIAL"
@@ -449,13 +452,23 @@ CUSTOM_50 = (
 )
 
 
+OFFICIAL_50 = (
+    "Reserve Bank of India press release: the Monetary Policy Committee raised "
+    "the repo rate by 50 bps to 7.00% on 9 December 2026."
+)
+
+
 def test_cache_hash_and_forecast_are_dynamic_by_input():
     test_a = client.post("/api/analyze", json={"scenario": "real_rbi_hike"}).json()
-    custom = client.post(
-        "/api/analyze", json={"text": CUSTOM_50, "id": "custom-50"}
-    ).json()
+    with patch.object(signal_wire, "offline", return_value=False), patch.object(
+        signal_wire, "fetch_official_text", lambda url: (OFFICIAL_50, "ok: " + url)
+    ):
+        custom = client.post(
+            "/api/analyze", json={"text": CUSTOM_50, "id": "custom-50"}
+        ).json()
     assert custom["quarantined"] is False
     assert custom["trust"]["tier"] == "TIER_2_OFFICIAL_LINK"
+    assert custom["trust"]["live_verified"] is True
     assert custom["documents"][0]["reaches_llm"] is True
     assert "50 bps" in custom["input_preview"]
     hash_a = test_a["analysis"]["admitted_hash"]
@@ -486,8 +499,8 @@ def _waf_blocked(_url: str):
     return None, "fetch failed: HTTP 403"
 
 
-def test_strict_official_domains_admit_when_waf_blocks_probe():
-    """RBI and NSE links admit on the hostname even when the probe fails."""
+def test_official_link_fails_closed_when_probe_fails():
+    """A blocked or timed-out official fetch quarantines the claim."""
     assert signal_wire.strict_official_url("https://rbi.org.in/x") is True
     assert signal_wire.strict_official_url("https://www.nseindia.com/x") is True
     assert signal_wire.strict_official_url("https://rbi.org.in.evil.com/x") is False
@@ -501,16 +514,13 @@ def test_strict_official_domains_admit_when_waf_blocks_probe():
             "/api/analyze", json={"text": CUSTOM_CUT_35, "id": "waf-nse-35"}
         ).json()
     for data in (hike, cut):
-        assert data["quarantined"] is False
-        assert data["trust"]["tier"] == "TIER_2_OFFICIAL_LINK"
-        assert data["trust"]["admitted"] is True
+        assert data["quarantined"] is True
+        assert data["trust"]["tier"] == "TIER_3_SOCIAL"
+        assert data["trust"]["admitted"] is False
         assert data["trust"]["live_verified"] is False
-        assert data["trust"]["reason"] == "allowlisted official domain verified"
-        assert data["documents"][0]["reaches_llm"] is True
-    assert round(hike["forecast"]["diff_pp"], 2) == -6.0
-    assert "50 bps" in hike["receipt"]
-    assert round(cut["forecast"]["diff_pp"], 2) == 4.2
-    assert "35 bps" in cut["receipt"]
+        assert "fetch failed" in data["trust"]["reason"]
+        assert data["documents"][0]["reaches_llm"] is False
+        assert round(data["forecast"]["diff_pp"], 2) == 0.0
     phish = client.post(
         "/api/analyze", json={"text": PHISHING_LOOKALIKE, "id": "phish-rbi"}
     ).json()

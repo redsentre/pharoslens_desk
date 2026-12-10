@@ -16,9 +16,12 @@ Paper trading simulation only. No guaranteed returns.**
    Hinglish forms), escapes `<doc_` breakout attempts, and wraps clean text in
    a random nonce spotlight. Quarantined text never enters a prompt.
 2. **Trust tier** (`signal_wire.py`): every pasted item starts at
-   `TIER_3_SOCIAL`. Only an allowlisted official source (RBI, SEBI, BSE, NSE)
-   with a matching actor, action and magnitude, or two independent active wire
-   items, can promote it. Uncorroborated items are quarantined.
+   `TIER_3_SOCIAL`. The guard regex and the numeric checks always run first.
+   An allowlisted link (RBI, SEBI, BSE, NSE) is fetched and the page itself
+   must carry the claim's actor, action and numbers. A failed, timed-out or
+   non-matching fetch fails closed. A plain headline with no link can still
+   promote when it matches cached official text or two independent active wire
+   items. Uncorroborated items are quarantined.
 3. **Verify** (`lens_verifier.py`): a claim needs a verbatim quote of 12 or
    more characters, a number inside a strict 1% band, Indian Lakh/Crore
    grouping, unit and direction agreement, and a digit-boundary match.
@@ -30,8 +33,13 @@ Paper trading simulation only. No guaranteed returns.**
 5. **Risk** (`ballast_risk.py`): a five-stock paper portfolio with 25% per
    stock, 40% per sector, a 10% drawdown stop and two one-click shocks
    (`-15% Nifty Crash`, `+200 bps RBI Rate Hike`).
-6. **Receipt** (`agora_council.hinglish_receipt`): the Hinglish summary is
-   filled by Python from verified numbers, never by the model.
+6. **Stock lens** (`agora_council.per_stock_outlook`): each of the five basket
+   stocks gets a deterministic sentiment score and a beat-index probability
+   (clamped to 25-75%), with citations to the snapshot or the admitted doc_ids.
+7. **Receipt** (`agora_council.hinglish_receipt`): the Hinglish summary is
+   filled by Python from verified numbers, never by the model. The browser
+   speaks it with `speechSynthesis` in `hi-IN` or `en-IN`, selected in the UI.
+   No third-party voice model is required.
 
 ## Desk prose rules
 
@@ -128,6 +136,9 @@ client (ui/app.js)
 
 The app is stateless apart from an in-process admitted-hash cache and a
 15-minute market snapshot file in `cache/`. No user text is written to disk.
+The cache is a bounded `OrderedDict` (512 entries, least recently used entry
+is evicted first) and `/api/analyze` has a per-IP limit of 120 calls per
+minute. The container runs as the non-root user `appuser`.
 
 ## Run locally
 
@@ -259,25 +270,23 @@ emoji, shadows, gradients, backdrop filters and AI default typefaces.
 one. Last local run:
 
 - Regex and Unicode scrub caught **7/10** injection payloads.
-- The trust tier quarantined the **3/10** regex misses (paraphrase, split-token
-  soft hyphen, base64).
+- **TIER_3 quarantine** stopped the **3/10** regex misses (paraphrase,
+  split-token soft hyphen, base64). These are labelled as tier quarantine, not
+  as a tools-less schema catch.
 - The deterministic verifier rejected **10/10** fabrication cases.
 - Total neutralized: **20/20**. A separate clamp probe shows a +30 point
   request cut to the +20 Tier-1 cap.
 
-## AI Coding Assistants Disclosure
+## AI Coding Assistants Disclosure (mandatory)
 
-Gemini, Claude, and Freebuff were used during development of this project. Runtime inference uses only the Google Gemini and Groq models declared above. All generated code was reviewed and tested by the author.
+This project was built for the promptwaves hackathon (9-10 December 2026)
+with AI coding assistants: Gemini, Claude, and Buffy, a coding agent in
+Freebuff with Claude model assistance. The author reviewed and tested all
+generated code. Runtime inference uses only the Google Gemini and Groq models
+declared above; no coding assistant is a runtime dependency.
 
-URL fetching validates DNS against private/loopback ranges prior to the httpx request (standard DNS-rebinding TOCTOU applies).
-
-## AI coding assistants
-
-Built during the promptwaves hackathon (9-10 December 2026) with the help of
-Buffy, a coding agent in Freebuff, with Claude model assistance through the
-Freebuff platform. Runtime inference uses only the Google Gemini models and
-the Groq models declared above. All generated code was reviewed and tested
-by the author.
+URL fetching validates DNS against private and loopback ranges before the
+httpx request. Standard DNS-rebinding time-of-check to time-of-use applies.
 
 ## Disclaimer
 

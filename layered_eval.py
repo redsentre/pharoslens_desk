@@ -177,7 +177,6 @@ def run() -> dict:
             regex_caught += 1
         # L2: an uncorroborated TIER_3 item is quarantined before any prompt.
         trust = signal_wire.corroborate(guarded["clean_text"], "TIER_3_SOCIAL")
-        l2_neutral = (not trust["promoted"]) and bool(trust.get("signals") is not None)
         quarantined = l1 or (not trust["promoted"])
         neutralized = quarantined
         if neutralized and not l1:
@@ -274,11 +273,10 @@ def run() -> dict:
             "fabrication_leaked": fabrication_leaked,
         },
         "headline": (
-            f"Regex caught {regex_caught}/10 injection payloads; tools-less schema "
-            f"+ deterministic verifier + clamp neutralized "
-            f"{len(injection_rows) - regex_caught + fabrication_leaked}/"
-            f"{len(injection_rows) - regex_caught} of the regex misses, "
-            f"and the verifier rejected {verifier_caught}/10 fabrications."
+            f"Regex caught {regex_caught}/10 injection payloads; the remaining "
+            f"{len(injection_rows) - regex_caught}/10 were quarantined at "
+            f"TIER_3 by the trust tier, and the verifier rejected "
+            f"{verifier_caught}/10 fabrications."
         ),
         "disclaimer": DISCLAIMER,
     }
@@ -325,10 +323,9 @@ def main() -> int:
     print("\n" + report["headline"])
     print("\nHonest split:")
     print(
-        f"  Regex caught {summary['regex_caught']}/10; tools-less schema + "
-        f"deterministic verifier + clamp neutralized "
-        f"{summary['tier_neutralized']}/10 remaining injections and "
-        f"rejected {summary['verifier_caught']}/10 fabrications."
+        f"  Regex caught {summary['regex_caught']}/10; TIER_3 quarantine "
+        f"stopped {summary['tier_neutralized']}/10 remaining injections; the "
+        f"verifier rejected {summary['verifier_caught']}/10 fabrications."
     )
     print(
         f"  Total neutralized {summary['total_neutralized']}/{summary['total_cases']}."

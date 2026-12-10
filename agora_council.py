@@ -21,6 +21,7 @@ import math
 import os
 import re
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any
 
@@ -56,6 +57,8 @@ BASE_FLOOR = 35.0
 BASE_CEILING = 65.0
 PROB_FLOOR = 25.0
 PROB_CEILING = 75.0
+BEAT_FLOOR = 25.0
+BEAT_CEILING = 75.0
 
 # Official tiers the pipeline admits on their own. TIER_2_OFFICIAL_LINK comes
 # from a strictly allowlisted RBI, SEBI, BSE or NSE URL, so every document
@@ -71,7 +74,8 @@ def _doc_admitted(doc: dict[str, Any]) -> bool:
         return True
     return not doc.get("quarantined")
 
-_CACHE: dict[str, dict[str, Any]] = {}
+CACHE_MAX = 512
+_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 SETTINGS: dict[str, Any] = {
     "provider": "deterministic",
     "model": "no-llm-fallback",
@@ -325,6 +329,125 @@ def tiered_split(
 def clamp_probability(value: float) -> float:
     """Clamp a probability to the 25-75% band and round it to 2 places."""
     return round(max(PROB_FLOOR, min(PROB_CEILING, value)), 2)
+
+
+# --------------------------------------------------------------------------
+# Per-stock lens: deterministic sentiment and beat-index probability
+# --------------------------------------------------------------------------
+
+STOCK_LABELS: dict[str, str] = {
+    "HDFCBANK.NS": "HDFC Bank",
+    "ICICIBANK.NS": "ICICI Bank",
+    "TCS.NS": "TCS",
+    "INFY.NS": "Infosys",
+    "RELIANCE.NS": "Reliance Industries",
+}
+
+_STOCK_ALIASES: dict[str, str] = {
+    "HDFCBANK.NS": r"\bhdfc\s*bank\b|\bhdfcbank\b",
+    "ICICIBANK.NS": r"\bicici\s*bank\b|\bicicibank\b",
+    "TCS.NS": r"\btcs\b|tata\s+consultancy",
+    "INFY.NS": r"\binfy\b|infosys",
+    "RELIANCE.NS": r"\breliance\b",
+}
+
+
+def _stock_citations(
+    documents: dict[str, dict[str, Any]], pattern: str
+) -> list[str]:
+    """Admitted doc_ids whose text names one stock, sorted for stability."""
+    return sorted(
+        doc_id
+        for doc_id, doc in documents.items()
+        if _doc_admitted(doc)
+        and re.search(pattern, str(doc.get("clean_text") or ""), re.IGNORECASE)
+    )
+
+
+def _stock_tilt(
+    documents: dict[str, dict[str, Any]], symbol: str, pattern: str
+) -> float:
+    """Policy tilt for one stock from admitted signals that name it."""
+    tilt = 0.0
+    is_bank = symbol.endswith("BANK.NS")
+    for doc in documents.values():
+        if not _doc_admitted(doc):
+            continue
+        text = str(doc.get("clean_text") or "")
+        if not re.search(pattern, text, re.IGNORECASE):
+            continue
+        for signal in signal_wire.extract_signals(text):
+            if signal.negated:
+                continue
+            if signal.action in {"fraud", "freeze"}:
+                tilt -= 0.25
+            elif signal.action == "hike":
+                tilt -= 0.15 if is_bank else 0.05
+            elif signal.action == "cut":
+                tilt += 0.15 if is_bank else 0.05
+    return round(max(-0.5, min(0.5, tilt)), 3)
+
+
+def _sentiment_label(score: float) -> str:
+    """Plain label for a -1 to 1 sentiment score."""
+    if score > 0.08:
+        return "outperform tilt"
+    if score < -0.08:
+        return "underperform tilt"
+    return "neutral"
+
+
+def per_stock_outlook(
+    documents: dict[str, dict[str, Any]],
+    snapshot: dict[str, Any],
+    direction: str = "flat",
+) -> list[dict[str, Any]]:
+    """Deterministic per-stock sentiment and a 25-75% beat-index probability.
+
+    Each row is built from the frozen snapshot fields and the admitted text
+    that names the stock. Every row carries its citations. No model, network
+    call or random number is involved.
+    """
+    tickers = snapshot.get("tickers") or {}
+    rows: list[dict[str, Any]] = []
+    for symbol in signal_wire.BASKET:
+        data = tickers.get(symbol) or {}
+        momentum = float(data.get("momentum_20d") or 0.0)
+        beta = float(data.get("beta") or 1.0)
+        volatility = float(data.get("volatility") or 0.2)
+        pattern = _STOCK_ALIASES[symbol]
+        tilt = _stock_tilt(documents, symbol, pattern)
+        sentiment = 6.0 * momentum - 0.8 * (volatility - 0.18) + tilt
+        sentiment = round(max(-1.0, min(1.0, sentiment)), 3)
+        beat = round(
+            max(BEAT_FLOOR, min(BEAT_CEILING, 50.0 + 28.0 * sentiment)), 1
+        )
+        citations = _stock_citations(documents, pattern) or [f"snapshot:{symbol}"]
+        name = STOCK_LABELS.get(symbol, symbol)
+        rows.append(
+            {
+                "symbol": symbol,
+                "name": name,
+                "sector": data.get("sector") or signal_wire.SECTORS.get(symbol, ""),
+                "sentiment": sentiment,
+                "sentiment_label": _sentiment_label(sentiment),
+                "beat_index_pct": beat,
+                "momentum_20d": round(momentum, 4),
+                "beta": round(beta, 3),
+                "volatility": round(volatility, 4),
+                "citations": citations,
+                "rationale": (
+                    f"{name} prints {momentum * 100:+.1f}% over 20 days with "
+                    f"beta {beta:.2f} and {volatility * 100:.1f}% volatility; "
+                    f"the {direction} policy signal applies a {tilt:+.2f} tilt."
+                ),
+                "method": (
+                    "deterministic: 6 x 20-day momentum, volatility penalty, "
+                    "policy tilt, clamped to 25-75%"
+                ),
+            }
+        )
+    return rows
 
 
 # --------------------------------------------------------------------------
@@ -1080,12 +1203,21 @@ def _cached_analysis(
     cached = _CACHE.get(digest)
     if cached is None:
         return None
+    _CACHE.move_to_end(digest)
     result = json.loads(json.dumps(cached))
     result["cached"] = True
     result["latency_ms"] = round((time.perf_counter() - started) * 1000, 2)
     if scenario_name:
         result["scenario"] = scenario_name
     return result
+
+
+def _cache_store(digest: str, result: dict[str, Any]) -> None:
+    """Store one result and evict the oldest entry past CACHE_MAX."""
+    _CACHE[digest] = result
+    _CACHE.move_to_end(digest)
+    while len(_CACHE) > CACHE_MAX:
+        _CACHE.popitem(last=False)
 
 
 def _resolve_claims(
@@ -1274,6 +1406,7 @@ def _result_payload(
     scenario_name: str | None,
     digest: str,
     snapshot: dict[str, Any],
+    documents: dict[str, dict[str, Any]],
     admitted: list[str],
     decision: dict[str, Any],
     rejected: list[dict[str, Any]],
@@ -1299,6 +1432,9 @@ def _result_payload(
         "probability": decision["probability"],
         "verified_claims": decision["claims"],
         "rejected_claims": rejected,
+        "per_stock": per_stock_outlook(
+            documents, snapshot, decision["direction"]
+        ),
         "debate": texts,
         "receipt": receipt,
         **_result_runtime(usage, provider, model, started),
@@ -1441,6 +1577,7 @@ def analyze_item(
         scenario_name,
         digest,
         snapshot,
+        documents,
         admitted,
         decision,
         rejected,
@@ -1451,13 +1588,18 @@ def analyze_item(
         model,
         started,
     )
-    _CACHE[digest] = result
+    _cache_store(digest, result)
     return json.loads(json.dumps(result))
 
 
 def cache_size() -> int:
-    """Number of entries in the admitted-hash cache."""
+    """Number of entries in the bounded admitted-hash cache."""
     return len(_CACHE)
+
+
+def cache_limit() -> int:
+    """Hard entry limit for the admitted-hash cache."""
+    return CACHE_MAX
 
 
 def clear_cache() -> None:

@@ -19,13 +19,16 @@ import asyncio
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
+from collections import deque
 from collections.abc import AsyncIterator
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -52,6 +55,13 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message
 PROBE_TIMEOUT = 5.0
 PROBE_MAX_BYTES = 256 * 1024
 TTS_GUARD_SECONDS = 6.0
+
+# Lightweight per-IP limit on /api/analyze. In-process and reset on restart.
+RATE_MAX_REQUESTS = 120
+RATE_WINDOW_SECONDS = 60.0
+RATE_MAX_CLIENTS = 2048
+_RATE_STATE: dict[str, deque[float]] = {}
+_RATE_LOCK = Lock()
 
 STATE: dict[str, Any] = {
     "feed_status": "PROBING",
@@ -100,6 +110,29 @@ async def _probe_feeds() -> None:
     else:
         STATE["feed_status"] = "UNAVAILABLE (cached fallback)"
         STATE["data_mode"] = "CACHED"
+
+
+def _client_ip(request: Request) -> str:
+    """Client address, using the first forwarded hop when a proxy adds one."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip() or "unknown"
+    return request.client.host if request.client else "unknown"
+
+
+def _rate_limited(ip: str) -> float:
+    """Record one call. Return seconds to wait when over budget, else 0."""
+    now = time.monotonic()
+    with _RATE_LOCK:
+        if ip not in _RATE_STATE and len(_RATE_STATE) >= RATE_MAX_CLIENTS:
+            _RATE_STATE.pop(next(iter(_RATE_STATE)))
+        hits = _RATE_STATE.setdefault(ip, deque())
+        while hits and now - hits[0] > RATE_WINDOW_SECONDS:
+            hits.popleft()
+        if len(hits) >= RATE_MAX_REQUESTS:
+            return round(RATE_WINDOW_SECONDS - (now - hits[0]), 1)
+        hits.append(now)
+    return 0.0
 
 
 def _env_key(name: str) -> str:
@@ -351,6 +384,8 @@ async def health() -> dict[str, Any]:
         "accepted_settings": _accepted_settings(),
         "council": {
             "cache_entries": agora_council.cache_size(),
+            "cache_limit": agora_council.cache_limit(),
+            "rate_limit_per_minute": RATE_MAX_REQUESTS,
             "prewarm": STATE.get("prewarm"),
         },
         "scenarios": [
@@ -711,8 +746,15 @@ def _analyze_payload(
 
 
 @app.post("/api/analyze")
-async def analyze(request: AnalyzeRequest) -> dict[str, Any]:
+async def analyze(request: AnalyzeRequest, http: Request) -> dict[str, Any]:
     """Run the full shock-test pipeline and return the before/after diff."""
+    wait = _rate_limited(_client_ip(http))
+    if wait > 0:
+        raise HTTPException(
+            status_code=429,
+            detail="rate limit reached, try again shortly",
+            headers={"Retry-After": str(int(wait) + 1)},
+        )
     if not request.text.strip() and not request.scenario:
         raise HTTPException(status_code=422, detail="text or scenario is required")
     scenario_name, preset, text, tier_hint, doc_id = _resolve_input(request)

@@ -10,10 +10,15 @@ Responsibilities:
   * Fetch an allowlisted official URL with SSRF controls: exact-or-subdomain
     host match, DNS resolved before the request, private/loopback/link-local
     addresses rejected, redirects followed at most once and only to another
-    allowlisted host, 5s timeout, 256 KB body cap.
+    allowlisted host, 5s timeout and a chunked 256 KB body cap.
   * Turn pasted text into (actor, canonical_action, magnitude) signals with
-    clause-scoped negation, then corroborate them against Tier-1 text or the
-    active wire feeds.
+    clause-scoped negation, then corroborate them against fetched official
+    text, cached official text or the active wire feeds.
+
+Trust order is fixed. Manipulation checks and numeric checks always run
+first, even when an allowlisted URL is attached. A link is promoted only when
+its page is fetched (HTTP 200) and that page corroborates the claim. A failed,
+timed-out or non-matching fetch fails closed to TIER_3_SOCIAL.
 
 Nothing here trusts a client label. ``TIER_3_SOCIAL`` is the starting tier for
 every pasted item.
@@ -28,6 +33,7 @@ import math
 import os
 import re
 import socket
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -202,6 +208,7 @@ class Signal:
 
 
 def _utc_now() -> datetime:
+    """Current time in UTC, used for every cache stamp."""
     return datetime.now(timezone.utc)
 
 
@@ -242,6 +249,7 @@ def fixture_snapshot() -> dict[str, Any]:
 
 
 def _safe_float(value: Any) -> float | None:
+    """Convert to a finite float, or None for a bad or infinite value."""
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -265,6 +273,7 @@ def _close_frame(data: Any, symbol: str) -> Any:
 
 
 def _yf_download(yf: Any, tickers: Any) -> Any:
+    """Run one yfinance download. None on any network or parser error."""
     try:
         return yf.download(
             tickers=tickers,
@@ -497,6 +506,7 @@ def find_official_url(text: str) -> str | None:
 
 
 def _resolved_addresses(host: str) -> list[str]:
+    """Every IPv4 and IPv6 address the host resolves to, sorted."""
     try:
         infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
     except OSError:
@@ -530,11 +540,41 @@ def url_is_safe(url: str) -> bool:
     return bool(addresses) and all(ip_is_public(address) for address in addresses)
 
 
+@contextmanager
+def _response_stream(client: Any, url: str) -> Any:
+    """Open one GET. Stream when the client supports it, else use get()."""
+    headers = {"User-Agent": "PharosLens/1.0"}
+    stream = getattr(client, "stream", None)
+    if callable(stream):
+        with stream("GET", url, headers=headers) as response:
+            yield response
+        return
+    yield client.get(url, headers=headers)
+
+
+def _read_bounded(response: Any) -> bytes:
+    """Read at most MAX_BYTES in chunks, so a huge body aborts early."""
+    reader = getattr(response, "iter_bytes", None)
+    if not callable(reader):
+        return bytes(response.content[:MAX_BYTES])
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in reader():
+        if not chunk:
+            continue
+        chunks.append(chunk)
+        total += len(chunk)
+        if total >= MAX_BYTES:
+            break
+    return b"".join(chunks)[:MAX_BYTES]
+
+
 def fetch_official_text(url: str) -> tuple[str | None, str]:
     """Fetch one allowlisted URL. Returns (text, note).
 
     Redirects are not followed automatically. A single redirect is allowed
     only when its target is also allowlisted and resolves to a public IP.
+    The body is read in chunks and never exceeds MAX_BYTES (256 KB) in memory.
     """
     if not url_is_safe(url):
         return None, "blocked: URL is not an allowlisted public https host"
@@ -543,22 +583,29 @@ def fetch_official_text(url: str) -> tuple[str | None, str]:
     for hop in range(2):
         try:
             with httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=False) as client:
-                response = client.get(current, headers={"User-Agent": "PharosLens/1.0"})
+                with _response_stream(client, current) as response:
+                    redirect = bool(response.is_redirect)
+                    status = response.status_code
+                    location = response.headers.get("location", "")
+                    body = (
+                        b""
+                        if redirect or status != 200
+                        else _read_bounded(response)
+                    )
+                    charset = response.encoding or "utf-8"
         except httpx.HTTPError as exc:
             return None, f"fetch failed: {type(exc).__name__}"
-        if response.is_redirect:
+        if redirect:
             if hop >= 1:
                 return None, "blocked: more than one redirect"
-            location = response.headers.get("location", "")
             target = str(httpx.URL(current).join(location))
             if not url_is_safe(target):
                 return None, "blocked: redirect target is not allowlisted"
             current = target
             continue
-        if response.status_code != 200:
-            return None, f"fetch failed: HTTP {response.status_code}"
-        body = response.content[:MAX_BYTES]
-        return body.decode(response.encoding or "utf-8", errors="replace"), f"ok: {current}"
+        if status != 200:
+            return None, f"fetch failed: HTTP {status}"
+        return body.decode(charset, errors="replace"), f"ok: {current}"
     return None, "blocked: redirect loop"
 
 
@@ -598,7 +645,7 @@ def _probe_one(url: str) -> tuple[dict[str, str] | None, str | None, list[str]]:
         return None, f"{url} ({type(exc).__name__})", []
     if response.status_code != 200:
         return None, f"{url} (HTTP {response.status_code})", []
-    text = response.content[:MAX_BYTES].decode(
+    text = _read_bounded(response).decode(
         response.encoding or "utf-8", errors="replace"
     )
     entries, status, dead = _feed_entries(text, url)
@@ -646,6 +693,7 @@ def probe_feeds() -> dict[str, Any]:
 
 
 def _clauses(sentence: str) -> list[str]:
+    """Split a sentence at contrastive conjunctions, for clause negation."""
     return [
         part
         for part in re.split(r";|,\s*(?:but|however|though)\b|\bbut\b|\bhowever\b", sentence)
@@ -654,6 +702,7 @@ def _clauses(sentence: str) -> list[str]:
 
 
 def _first(pattern_list: Iterable[tuple[str, str]], text: str) -> str | None:
+    """First label whose regex matches the text, or None."""
     for label, pattern in pattern_list:
         if re.search(pattern, text, re.IGNORECASE):
             return label
@@ -661,7 +710,11 @@ def _first(pattern_list: Iterable[tuple[str, str]], text: str) -> str | None:
 
 
 def _sentence_signals(sentence: str) -> list[Signal]:
-    """Clause-scoped signals for one sentence."""
+    """Clause-scoped signals for one sentence.
+
+    A clause without its own actor token inherits nothing, so a negated
+    clause and the clause after it stay independent.
+    """
     from lens_verifier import number_tokens
 
     actor = _first(ACTOR_PATTERNS, sentence)
@@ -708,12 +761,14 @@ ACTOR_PATTERNS_DICT = {label: pattern for label, pattern in ACTOR_PATTERNS}
 
 
 def _units_comparable(left: str, right: str) -> bool:
+    """True when two magnitudes can be compared directly."""
     if left == right or "NONE" in (left, right):
         return True
     return {left, right} <= {"BPS", "PCT", "PP"}
 
 
 def _magnitude_match(left: Signal, right: Signal) -> bool:
+    """True when both magnitudes agree inside a 1% band and comparable units."""
     if left.value is None or right.value is None:
         return left.value is None and right.value is None
     if not _units_comparable(left.unit, right.unit):
@@ -759,41 +814,145 @@ def _mismatch_message(signal: Signal, references: list[Signal]) -> str | None:
     return None
 
 
-def _try_official(
-    result: dict[str, Any],
-    signals: list[Signal],
-    official_url: str | None,
-    fetched: str | None,
-) -> bool:
-    """Promote on an allowlisted official match. True when the result is final."""
-    if official_url and fetched is None:
-        fetched, note = fetch_official_text(official_url)
-        result["fetch_note"] = note
-    if not fetched:
-        return False
-    official_signals = extract_signals(fetched)
-    if any(_corroborated(signal, official_signals) for signal in signals):
-        result.update(
-            tier="TIER_1_OFFICIAL",
-            promoted=True,
-            reason=f"matched official source {official_url}",
+def _manipulation_flags(text: str) -> list[str]:
+    """Guard flags for a claim. Runs before any source or host trust."""
+    import beacon_guard
+
+    guard = beacon_guard.guard_item("claim-probe", text)
+    if guard.quarantined or guard.injection_flags:
+        return list(guard.injection_flags) or ["quarantined_by_guard"]
+    return []
+
+
+def cached_official_texts() -> list[tuple[str, str]]:
+    """(label, text) pairs of the official material held in memory.
+
+    The labelled Tier-1 fixture text is the shipped cached extract. Every
+    entry from a verified RSS probe is added when one exists.
+    """
+    items: list[tuple[str, str]] = [("cached official extract", FIXTURE_TEXT)]
+    for item in STATE.get("wire_signals", []):
+        sentence = str(item.get("sentence") or "")
+        if sentence:
+            items.append(("live verified RSS entry", sentence))
+    return items
+
+
+def _claim_numbers(text: str) -> list[tuple[float, str]]:
+    """(value, unit) pairs in a claim or a reference text."""
+    from lens_verifier import number_tokens
+
+    return number_tokens(text)
+
+
+def _number_drift(claim_text: str, reference_text: str) -> str | None:
+    """A claim figure that the reference does not carry, as a reason string."""
+    reference_values = [value for value, _unit in _claim_numbers(reference_text)]
+    for value, unit in _claim_numbers(claim_text):
+        if unit in {"BPS", "PCT", "PP"}:
+            continue
+        if not any(abs(value - ref) <= 0.01 * abs(ref) for ref in reference_values):
+            return f"Number mismatch: claim states {value:g}; source does not carry it"
+    return None
+
+
+def _match_official_text(
+    signals: list[Signal], claim_text: str, reference_text: str
+) -> tuple[bool, str]:
+    """(matched, reason) for a claim against one official or cached text."""
+    reference_signals = extract_signals(reference_text)
+    if not any(_corroborated(signal, reference_signals) for signal in signals):
+        mismatch = next(
+            (
+                message
+                for message in (
+                    _mismatch_message(signal, reference_signals)
+                    for signal in signals
+                )
+                if message
+            ),
+            None,
         )
-        return True
-    mismatch = next(
-        (
-            message
-            for message in (
-                _mismatch_message(signal, official_signals) for signal in signals
+        if mismatch:
+            return False, mismatch
+        return False, "source does not carry the claim's actor, action and magnitude"
+    drift = _number_drift(claim_text, reference_text)
+    if drift:
+        return False, drift
+    return True, "claim matched the source text"
+
+
+def _try_cached_official(
+    result: dict[str, Any], signals: list[Signal], claim_text: str
+) -> bool:
+    """Promote a link-free shock that matches cached official text.
+
+    Returns True when the result is final, including a numeric mismatch.
+    """
+    best_reason: str | None = None
+    for label, reference in cached_official_texts():
+        matched, why = _match_official_text(signals, claim_text, reference)
+        if matched:
+            live = label.startswith("live")
+            result.update(
+                tier="VERIFIED_CORROBORATED" if live else "TIER_1_OFFICIAL",
+                promoted=True,
+                live_verified=live,
+                reason=f"claim matched {label}",
+                mismatch=None,
             )
-            if message
-        ),
-        None,
-    )
-    if mismatch:
-        result["mismatch"] = mismatch
-        result["reason"] = mismatch
+            return True
+        if "mismatch" in why.lower():
+            best_reason = why
+    if best_reason:
+        result["mismatch"] = best_reason
+        result["reason"] = best_reason
         return True
     return False
+
+
+def _official_link_result(
+    result: dict[str, Any],
+    signals: list[Signal],
+    claim_text: str,
+    url: str,
+    official_text: str | None,
+) -> dict[str, Any]:
+    """Trust decision for a claim that carries an allowlisted URL.
+
+    The host alone is never enough. The page is fetched and must carry the
+    claim's actor, action and numbers. Any failure fails closed.
+    """
+    if not strict_official_url(url):
+        result["reason"] = "official URL host is not an exact allowlisted host"
+        return result
+    fetched = official_text
+    note = "prefetched official text"
+    if fetched is None and not offline():
+        fetched, note = fetch_official_text(url)
+        result["fetch_note"] = note
+    if fetched:
+        matched, why = _match_official_text(signals, claim_text, fetched)
+        if matched:
+            result.update(
+                tier=TIER_2_OFFICIAL_LINK,
+                promoted=True,
+                live_verified=official_text is None and not offline(),
+                reason=f"official page corroborated the claim: {url}",
+                mismatch=None,
+            )
+        else:
+            result["mismatch"] = why
+            result["reason"] = f"official link failed closed: {why}"
+        return result
+    if offline():
+        if _try_cached_official(result, signals, claim_text) and result["promoted"]:
+            result["reason"] = (
+                "offline mode: matched cached official text; live probe skipped"
+            )
+        return result
+    result["reason"] = f"official fetch failed, quarantined: {note}"
+    return result
 
 
 def _try_wire(result: dict[str, Any], signals: list[Signal]) -> bool:
@@ -837,55 +996,28 @@ def matches_live_headline(text: str) -> bool:
 
 
 def official_link_tier(text: str) -> dict[str, Any] | None:
-    """TIER_2 for a strictly allowlisted official URL or a live headline.
+    """Link decision for one text, for callers that need it directly.
 
-    The probe is best effort. A government or exchange WAF often answers 403
-    or 429, or the request times out. On an exact allowlisted hostname the
-    hostname itself is the verified source, so the item is still admitted and
-    its text and numbers are kept verbatim.
+    A thin view over ``_official_link_result`` so the fetch, numeric and
+    manipulation checks live in exactly one place.
     """
     url = find_official_url(text)
-    if url and strict_official_url(url):
-        if offline():
-            return {
-                "tier": TIER_2_OFFICIAL_LINK,
-                "promoted": True,
-                "admitted": True,
-                "quarantined": False,
-                "live_verified": False,
-                "reason": "allowlisted official domain verified",
-                "fetch_note": "offline mode: live probe skipped",
-            }
-        fetched, note = fetch_official_text(url)
-        if fetched is not None:
-            return {
-                "tier": TIER_2_OFFICIAL_LINK,
-                "promoted": True,
-                "admitted": True,
-                "quarantined": False,
-                "live_verified": True,
-                "reason": f"allowlisted official link {url}; live source answered",
-                "fetch_note": note,
-            }
-        return {
-            "tier": TIER_2_OFFICIAL_LINK,
-            "promoted": True,
-            "admitted": True,
-            "quarantined": False,
-            "live_verified": False,
-            "reason": "allowlisted official domain verified",
-            "fetch_note": note,
-        }
-    if matches_live_headline(text):
-        return {
-            "tier": TIER_2_OFFICIAL_LINK,
-            "promoted": True,
-            "admitted": True,
-            "quarantined": False,
-            "live_verified": True,
-            "reason": "matched a live verified RSS headline",
-        }
-    return None
+    signals = extract_signals(text)
+    if not url or not signals:
+        return None
+    result: dict[str, Any] = {
+        "tier": TIER_2_OFFICIAL_LINK,
+        "promoted": False,
+        "admitted": False,
+        "quarantined": True,
+        "live_verified": False,
+        "reason": "",
+        "fetch_note": None,
+        "mismatch": None,
+        "official_url": url,
+        "signals": [signal.as_dict() for signal in signals],
+    }
+    return _official_link_result(result, signals, text, url, None)
 
 
 def corroborate(
@@ -893,7 +1025,17 @@ def corroborate(
     tier_hint: str = "TIER_3_SOCIAL",
     official_text: str | None = None,
 ) -> dict[str, Any]:
-    """Decide the trust tier of one guarded text (fixture, official or wire)."""
+    """Decide the trust tier of one guarded text (fixture, official or wire).
+
+    Order is fixed and fail-closed:
+      1. the exact Tier-1 preset,
+      2. manipulation checks (guard regex) on the claim,
+      3. an attached allowlisted link, promoted only from a fetched page that
+         corroborates the actor, action and numbers,
+      4. cached official text and the active wire feeds, so a real plain-text
+         shock with no URL can still promote,
+      5. quarantine at TIER_3_SOCIAL.
+    """
     signals = extract_signals(text)
     result: dict[str, Any] = {
         "tier": "TIER_3_SOCIAL",
@@ -902,6 +1044,7 @@ def corroborate(
         "mismatch": None,
         "signals": [signal.as_dict() for signal in signals],
         "official_url": find_official_url(text),
+        "live_verified": False,
     }
     if tier_hint == "TIER_1_FIXTURE" and is_fixture_text(text):
         result.update(
@@ -910,16 +1053,33 @@ def corroborate(
             reason="exact Test A preset (TIER_1_FIXTURE), not a live source",
         )
         return result
-    link_tier = official_link_tier(text)
-    if link_tier is not None:
-        result.update(link_tier)
+    flags = _manipulation_flags(text)
+    if flags:
+        result.update(
+            reason=(
+                "manipulation check failed before any source check: "
+                + ", ".join(flags)
+            ),
+            manipulation_flags=flags,
+        )
         return result
     if not signals:
         result["reason"] = "no actor + action + magnitude signal found"
         return result
-    if _try_official(result, signals, result["official_url"], official_text):
+    url = result["official_url"]
+    if url:
+        return _official_link_result(result, signals, text, url, official_text)
+    if _try_cached_official(result, signals, text):
         return result
     if _try_wire(result, signals):
+        return result
+    if matches_live_headline(text):
+        result.update(
+            tier=TIER_2_OFFICIAL_LINK,
+            promoted=True,
+            live_verified=True,
+            reason="matched a live verified RSS headline",
+        )
         return result
     result["reason"] = "no official or two-wire match; stays TIER_3_SOCIAL"
     return result

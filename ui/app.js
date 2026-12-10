@@ -241,8 +241,8 @@ async function loadHealth() {
     const response = await fetch("/health", { headers: { Accept: "application/json" } });
     const data = await response.json();
     const feed = String(data.feed_status || "unknown");
-    const verified = (data.feed_detail && data.feed_detail.verified) || [];
-    const feedText = verified.length ? "live" : feed;
+    const feedText =
+      data.data_mode === "LIVE" ? "live" : feed;
     ["tel-nse", "tel-rbi", "tel-sebi"].forEach((id) => setText(id, feedText));
     setText("telemetry-status", "Provider " + data.active_provider + " on " + data.active_model + ". " + feed + ".");
     renderMarket(data.market, state.weights);
@@ -378,6 +378,23 @@ function render(data) {
   fillList("bear-list", (debate.bear || {}).points);
   fillList("skeptic-list", (debate.skeptic || {}).rebuttals);
   setText("judge-thesis", (debate.judge || {}).thesis || "No thesis.");
+
+  clearBody("stock-body");
+  const stockRows = analysis.per_stock || [];
+  stockRows.forEach((row) => {
+    addRow("stock-body", [
+      row.name + " (" + String(row.symbol || "").replace(".NS", "") + ")",
+      row.sector || "Pending",
+      signed(row.sentiment) + " " + row.sentiment_label,
+      number(row.beat_index_pct) + "% to beat the index",
+      (row.citations || []).join(", ")
+    ], 2);
+  });
+  if (!stockRows.length) {
+    addRow("stock-body", [
+      "No stock lens yet.", "Pending", "Pending", "Pending", "Pending"
+    ]);
+  }
 
   clearBody("trace-body");
   (data.documents || []).forEach((doc) => {
@@ -567,8 +584,10 @@ function speakText(text) {
     return;
   }
   window.speechSynthesis.cancel();
+  const language = byId("voice-lang");
+  const lang = language && language.value ? language.value : "hi-IN";
   const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = "hi-IN";
+  utterance.lang = lang;
   utterance.rate = 0.98;
   window.speechSynthesis.speak(utterance);
   setText("voice-status", "Reading the Hinglish line with browser speech.");
