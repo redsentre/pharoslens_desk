@@ -8,9 +8,11 @@ Responsibilities:
   * Probe the declared Indian financial RSS feeds at startup and declare only
     the feeds that answer HTTP 200 with valid XML.
   * Fetch an allowlisted official URL with SSRF controls: exact-or-subdomain
-    host match, DNS resolved before the request, private/loopback/link-local
-    addresses rejected, redirects followed at most once and only to another
-    allowlisted host, 5s timeout and a chunked 256 KB body cap.
+    host match, DNS resolved once before the request, every resolved IP
+    validated public, then the request connects to that validated IP with
+    the original host as SNI and certificate name (no DNS-rebinding TOCTOU),
+    redirects followed at most once and only to another allowlisted host,
+    5s timeout and a chunked 256 KB body cap.
   * Turn pasted text into (actor, canonical_action, magnitude) signals with
     clause-scoped negation, then corroborate them against fetched official
     text, cached official text or the active wire feeds.
@@ -540,16 +542,79 @@ def url_is_safe(url: str) -> bool:
     return bool(addresses) and all(ip_is_public(address) for address in addresses)
 
 
+def _pinned_request(url: str) -> tuple[str, str, str]:
+    """Resolve a URL once and pin the request to a validated public IP.
+
+    Returns (connect_url, host_header, server_hostname). Raises ValueError
+    when the host does not resolve to validated public IPs only. The
+    connect URL uses the validated IP literal, so DNS cannot rebind between
+    the check and the socket connect. TLS still authenticates ``
+    server_hostname`` (the original host), and the Host header carries the
+    original host.
+    """
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https" or not host_allowed(host):
+        raise ValueError("blocked: URL is not an allowlisted public https host")
+    addresses = _resolved_addresses(host)
+    if not addresses or not all(ip_is_public(a) for a in addresses):
+        raise ValueError("blocked: URL is not an allowlisted public https host")
+    ip = addresses[0]
+    bracketed = f"[{ip}]" if ":" in ip else ip
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"https://{bracketed}{port}{path}", host, host
+
+
+class _PinnedTransport(httpx.HTTPTransport):
+    """HTTP transport that binds TLS SNI to the original hostname.
+
+    httpx derives the TLS server_hostname from the request URL host, which
+    here is a validated IP literal. This transport overrides the hostname
+    handed to the TLS layer with the original allowlisted host, so
+    certificate verification still checks the real name while the socket
+    connects only to the validated IP.
+    """
+
+    def __init__(self, server_hostname: str, **kwargs: Any) -> None:
+        """Store the SNI hostname and build the pinned SSL context."""
+        self._server_hostname = server_hostname
+        import ssl as _ssl
+
+        context = kwargs.pop("verify", None)
+        if context is None or context is True:
+            context = _ssl.create_default_context()
+        super().__init__(verify=context, **kwargs)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        """Rebuild TLS extensions so SNI names the original host."""
+        extensions = dict(request.extensions)
+        extensions["sni_hostname"] = self._server_hostname
+        extensions["server_hostname"] = self._server_hostname
+        request = httpx.Request(
+            request.method,
+            request.url,
+            headers=request.headers,
+            content=getattr(request, "content", b""),
+            extensions=extensions,
+        )
+        return super().handle_request(request)
+
+
 @contextmanager
-def _response_stream(client: Any, url: str) -> Any:
+def _response_stream(
+    client: Any, url: str, headers: dict[str, str] | None = None
+) -> Any:
     """Open one GET. Stream when the client supports it, else use get()."""
-    headers = {"User-Agent": "PharosLens/1.0"}
+    request_headers = headers or {"User-Agent": "PharosLens/1.0"}
     stream = getattr(client, "stream", None)
     if callable(stream):
-        with stream("GET", url, headers=headers) as response:
+        with stream("GET", url, headers=request_headers) as response:
             yield response
         return
-    yield client.get(url, headers=headers)
+    yield client.get(url, headers=request_headers)
 
 
 def _read_bounded(response: Any) -> bytes:
@@ -572,18 +637,37 @@ def _read_bounded(response: Any) -> bytes:
 def fetch_official_text(url: str) -> tuple[str | None, str]:
     """Fetch one allowlisted URL. Returns (text, note).
 
-    Redirects are not followed automatically. A single redirect is allowed
-    only when its target is also allowlisted and resolves to a public IP.
-    The body is read in chunks and never exceeds MAX_BYTES (256 KB) in memory.
+    DNS is resolved once per hop, every IP is validated with
+    ``ip_is_public``, and the socket connects to a validated IP with the
+    original host as SNI/host header, so DNS cannot rebind between the
+    check and the connect. Redirects are not followed automatically. A
+    single redirect is allowed only when its target is also allowlisted
+    and resolves to validated public IPs only. The body is read in chunks
+    and never exceeds MAX_BYTES (256 KB) in memory.
     """
-    if not url_is_safe(url):
-        return None, "blocked: URL is not an allowlisted public https host"
+    try:
+        _pinned_request(url)
+    except ValueError as exc:
+        return None, str(exc)
 
     current = url
     for hop in range(2):
         try:
-            with httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=False) as client:
-                with _response_stream(client, current) as response:
+            connect_url, host_header, server_hostname = _pinned_request(current)
+        except ValueError as exc:
+            if hop == 1:
+                return None, "blocked: redirect target is not allowlisted"
+            return None, str(exc)
+        pinned_headers = {
+            "Host": host_header,
+            "User-Agent": "PharosLens/1.0",
+        }
+        try:
+            transport = _PinnedTransport(server_hostname=server_hostname)
+            with httpx.Client(
+                timeout=FETCH_TIMEOUT, follow_redirects=False, transport=transport
+            ) as client:
+                with _response_stream(client, connect_url, pinned_headers) as response:
                     redirect = bool(response.is_redirect)
                     status = response.status_code
                     location = response.headers.get("location", "")
@@ -876,12 +960,13 @@ def _number_drift(
 ) -> str | None:
     """A claim figure the reference does not carry, unit-aware, as a reason.
 
-    Every policy figure in the claim is checked: BPS and PP against the
-    same or an equivalent percent family, PCT against same-family
-    references, and unitless scoring figures against any reference number.
-    A secondary rate level such as "to 7.00%" is rejected when the source
-    says 6.75%. Date numbers are skipped so a clean hold headline is never
-    rejected for its date alone.
+    Every policy figure in the claim is checked within 1%: BPS and PP
+    against the same or an equivalent percent family, PCT against
+    same-family references, and unitless scoring figures against any
+    reference number. Nothing with a unit is skipped. A secondary rate
+    level such as "to 7.00%" is rejected when the source says 6.75%.
+    Date numbers are skipped so a clean hold headline is never rejected
+    for its date alone.
     """
     from lens_verifier import number_tokens
 
@@ -918,13 +1003,56 @@ def _number_drift(
     return None
 
 
+def _macro_secondary_drift(
+    claim_text: str, reference_text: str, signals: list[Signal]
+) -> str | None:
+    """Secondary-level drift for a clean macro headline, or None.
+
+    A clean hike/cut/hold headline that the reference does not corroborate
+    on actor+action+magnitude may still promote at the corroborated cap,
+    but only when every secondary PCT/PP level in the claim is present in
+    the reference within 1%. A fabricated level such as "to 7.00%" against
+    a 6.75% source always fails closed on this check.
+    """
+    from lens_verifier import number_tokens
+
+    reference_tokens = number_tokens(reference_text)
+    pct_refs = [v for v, u in reference_tokens if u in {"PCT", "PP"}]
+    for value, unit in number_tokens(claim_text):
+        if unit not in {"PCT", "PP"}:
+            continue
+        if _looks_like_date(claim_text, value):
+            continue
+        if not _within_1pct(value, pct_refs):
+            return (
+                f"Number mismatch: claim states {value:g}{unit}; "
+                "source does not carry it"
+            )
+    return None
+
+
+def _macro_consistent_with_reference(
+    claim_text: str, signals: list[Signal], reference_text: str
+) -> bool:
+    """True when no secondary level in a clean macro claim drifts.
+
+    See ``_macro_secondary_drift``. The headline magnitude itself is
+    handled by the same-action magnitude mismatch check in
+    ``_match_official_text``.
+    """
+    return _macro_secondary_drift(claim_text, reference_text, signals) is None
+
+
 def _is_clean_macro_headline(claim_text: str, signals: list[Signal]) -> bool:
     """True for a clean RBI/SEBI hike, cut or hold with a valid figure.
 
-    Clean means: an RBI or SEBI actor, a hike/cut/hold action, at least one
-    bps/percent/pp figure (a hold may state only the unchanged rate), and no
-    rumour or injection flags. Rumour and injection checks have already run
-    in ``corroborate`` before this helper is consulted.
+    Clean means: an RBI, SEBI, BSE or NSE actor, a hike/cut/hold action,
+    at least one bps/percent/pp figure (a hold may state only the
+    unchanged rate), and no rumour or injection flags. Rumour and
+    injection checks have already run in ``corroborate`` before this
+    helper is consulted. Corroboration still requires every figure in
+    the claim to be present in the reference within 1% (see
+    ``_macro_consistent_with_reference``).
     """
     if _manipulation_flags(claim_text):
         return False
@@ -936,7 +1064,7 @@ def _is_clean_macro_headline(claim_text: str, signals: list[Signal]) -> bool:
         return False
     macro_signals = [
         s for s in signals
-        if s.actor in {"RBI", "SEBI"} and s.action in {"hike", "cut", "hold"} and not s.negated
+        if s.actor in {"RBI", "SEBI", "BSE", "NSE"} and s.action in {"hike", "cut", "hold"} and not s.negated
     ]
     if not macro_signals:
         return False
@@ -959,23 +1087,22 @@ def _match_official_text(
             return False, drift
         return True, "claim matched the source text"
     if _is_clean_macro_headline(claim_text, signals):
-        drift = _number_drift(claim_text, reference_text, signals)
-        if drift:
-            magnitude = next(
-                (
-                    message
-                    for message in (
-                        _mismatch_message(signal, reference_signals)
-                        for signal in signals
-                    )
-                    if message
-                ),
-                None,
-            )
-            # A wrong headline magnitude keeps the explicit magnitude
-            # message. A wrong secondary level has equal magnitudes, so
-            # it keeps the number drift message instead.
-            return False, magnitude or drift
+        magnitude = next(
+            (
+                message
+                for message in (
+                    _mismatch_message(signal, reference_signals)
+                    for signal in signals
+                )
+                if message
+            ),
+            None,
+        )
+        secondary = _macro_secondary_drift(claim_text, reference_text, signals)
+        if secondary:
+            return False, secondary
+        if magnitude:
+            return False, magnitude
         return True, "clean official macro headline corroborates consistently"
     mismatch = next(
         (

@@ -233,7 +233,7 @@ Configured through `.env` (see `.env.example`):
   failover on HTTP 429 or timeout. With no key the route ends at the
   deterministic no-LLM fallback, so the demo never fails.
 
-## Data & AI Assistant Disclosure
+## Data & AI Coding Assistants Disclosure
 
 - Pasted text is processed in the current session only. It is not written to
   a database.
@@ -242,8 +242,10 @@ Configured through `.env` (see `.env.example`):
 - Market numbers come from Yahoo Finance through yfinance. Official text comes
   from the RBI, SEBI, BSE and NSE feeds.
 - The operators give no warranty of accuracy, uptime or fitness for trading.
-- URL fetching validates DNS against private and loopback ranges before the
-  httpx request. Standard DNS-rebinding time-of-check to time-of-use applies.
+- URL fetching resolves DNS once, validates every IP against private and
+  loopback ranges, then connects to a validated public IP with the original
+  host as TLS SNI and Host header, so DNS cannot rebind between the check
+  and the socket connect.
 - This project was built for the jsmyn.labs "Signal in the noise" hackathon
   (9-10 December 2026) with AI coding assistants: Gemini, Claude, and Buffy, a
   coding agent in Freebuff with Claude model assistance. The author reviewed

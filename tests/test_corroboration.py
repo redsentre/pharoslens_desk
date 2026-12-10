@@ -92,6 +92,31 @@ def test_rate_level_drift_rejected():
     assert round(data["forecast"]["after_pct"] - data["forecast"]["before_pct"], 4) == 0.0
 
 
+PLAIN_RATE_CUT = "RBI cut the repo rate by 50 bps"
+
+
+def test_plain_rate_cut_corroborates_at_tier2_cap():
+    """A plain 50 bps cut corroborates at VERIFIED_CORROBORATED (+/-10 pp)."""
+    import agora_council
+
+    result = signal_wire.corroborate(PLAIN_RATE_CUT)
+    assert result["promoted"] is True
+    assert result["tier"] == "VERIFIED_CORROBORATED"
+    assert signal_wire.tier_cap_points(result["tier"]) == 10
+    data = client.post(
+        "/api/analyze", json={"text": PLAIN_RATE_CUT, "id": "plain-cut"}
+    ).json()
+    assert data["quarantined"] is False
+    assert data["trust"]["tier"] == "VERIFIED_CORROBORATED"
+    drift = round(data["forecast"]["diff_pp"], 2)
+    assert drift != 0.0
+    assert -10.0 <= drift <= 10.0
+    assert data["analysis"]["cited_adjustment"] == drift
+    top = max(data["analysis"]["per_stock"], key=lambda row: row["beat_index_pct"])
+    assert f"Top stock call: {top['symbol']} {top['beat_index_pct']:.2f}% to beat Nifty" in data["analysis"]["receipt"]
+    assert agora_council.CACHE_MAX == 256
+
+
 def test_plain_text_real_shock_corroborates_without_a_link():
     """A real plain-text headline promotes against cached official text."""
     result = signal_wire.corroborate(REAL_PLAIN_HIKE)
@@ -133,6 +158,51 @@ def test_per_stock_lens_covers_the_basket_and_stays_clamped():
             "underperform tilt",
             "neutral",
         }
+
+
+def test_per_stock_outlook_respects_tier_clamp():
+    """Beat probabilities follow verified shocks and stay inside tier bounds."""
+    import agora_council
+
+    snapshot = signal_wire.fixture_snapshot()
+    docs = {}
+    flat = {row["symbol"]: row for row in agora_council.per_stock_outlook(docs, snapshot)}
+    # Tier-2 cap (+/-10 pp): a +60 shock is clamped before the sector shift.
+    tier2 = {
+        row["symbol"]: row
+        for row in agora_council.per_stock_outlook(
+            docs, snapshot, "up", cited_adjustment=60.0, tier="VERIFIED_CORROBORATED", cap=10
+        )
+    }
+    # Tier-1 cap (+/-20 pp): the same shock moves banks further, inside bounds.
+    tier1 = {
+        row["symbol"]: row
+        for row in agora_council.per_stock_outlook(
+            docs, snapshot, "up", cited_adjustment=60.0, tier="TIER_1_FIXTURE", cap=20
+        )
+    }
+    for symbol, row in tier2.items():
+        assert 25.0 <= row["beat_index_pct"] <= 75.0
+        assert abs(row["shock_shift_pp"]) <= 10.0
+        assert row["beat_index_pct"] > flat[symbol]["beat_index_pct"]
+        expected = round(
+            max(25.0, min(75.0, row["baseline_beat_pct"] + row["shock_shift_pp"])), 2
+        )
+        assert row["beat_index_pct"] == expected
+    bank1, bank2 = tier1["HDFCBANK.NS"], tier2["HDFCBANK.NS"]
+    assert bank1["shock_shift_pp"] == 20.0 and bank2["shock_shift_pp"] == 10.0
+    assert bank1["beat_index_pct"] > bank2["beat_index_pct"]
+    assert tier1["TCS.NS"]["shock_shift_pp"] < bank1["shock_shift_pp"]
+    down = agora_council.per_stock_outlook(
+        docs, snapshot, "down", cited_adjustment=-60.0, tier="VERIFIED_CORROBORATED", cap=10
+    )
+    for row in down:
+        assert 25.0 <= row["beat_index_pct"] <= 75.0
+        assert abs(row["shock_shift_pp"]) <= 10.0
+        assert row["beat_index_pct"] < flat[row["symbol"]]["beat_index_pct"]
+    # No tier passed means no shock is applied at all.
+    unrated = agora_council.per_stock_outlook(docs, snapshot, "up", cited_adjustment=60.0)
+    assert all(row["shock_shift_pp"] == 0.0 for row in unrated)
 
 
 def test_official_link_with_a_failed_fetch_stays_quarantined():

@@ -402,53 +402,92 @@ def _sentiment_label(score: float) -> str:
     return "neutral"
 
 
+# Sensitivity of each sector to a verified rate shock. Banking moves most
+# with the repo rate; IT least. Shift = sensitivity x tier-clamped delta.
+SECTOR_SENSITIVITY: dict[str, float] = {
+    "Banking": 1.0,
+    "Energy": 0.65,
+    "IT": 0.45,
+}
+
+
+def _sector_sensitivity(sector: str) -> float:
+    """Shock sensitivity for one sector, 0.5 when the sector is unknown."""
+    return round(float(SECTOR_SENSITIVITY.get(str(sector or ""), 0.5)), 3)
+
+
 def per_stock_outlook(
     documents: dict[str, dict[str, Any]],
     snapshot: dict[str, Any],
     direction: str = "flat",
+    cited_adjustment: float = 0.0,
+    tier: str | None = None,
+    cap: int | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministic per-stock sentiment and a 25-75% beat-index probability.
 
-    Each row is built from the frozen snapshot fields and the admitted text
-    that names the stock. Every row carries its citations. No model, network
-    call or random number is involved.
+    Baseline: 20-day alpha (momentum minus beta times index momentum), a
+    volatility penalty and the admitted-text tilt. The verified,
+    tier-clamped shock delta (cited_adjustment) then shifts each stock by
+    its sector sensitivity. The shift is clamped again to the active tier
+    cap (+/-20 or +/-10 pp) and the result stays inside [25%, 75%].
+    Each row carries its citations. No model or network call is involved.
     """
+    if cap is None:
+        cap = signal_wire.tier_cap_points(tier or "")
+    cap_value = float(cap or 0)
+    effective = max(-cap_value, min(cap_value, float(cited_adjustment or 0.0)))
     tickers = snapshot.get("tickers") or {}
+    index_momentum = float((snapshot.get("index") or {}).get("momentum_20d") or 0.0)
     rows: list[dict[str, Any]] = []
     for symbol in signal_wire.BASKET:
         data = tickers.get(symbol) or {}
         momentum = float(data.get("momentum_20d") or 0.0)
         beta = float(data.get("beta") or 1.0)
         volatility = float(data.get("volatility") or 0.2)
+        sector = data.get("sector") or signal_wire.SECTORS.get(symbol, "")
+        sensitivity = _sector_sensitivity(sector)
+        alpha = momentum - beta * index_momentum
         pattern = _STOCK_ALIASES[symbol]
         tilt = _stock_tilt(documents, symbol, pattern)
-        sentiment = 6.0 * momentum - 0.8 * (volatility - 0.18) + tilt
+        sentiment = 6.0 * alpha - 0.8 * (volatility - 0.18) + tilt
         sentiment = round(max(-1.0, min(1.0, sentiment)), 3)
-        beat = round(
-            max(BEAT_FLOOR, min(BEAT_CEILING, 50.0 + 28.0 * sentiment)), 1
+        baseline = round(
+            max(BEAT_FLOOR, min(BEAT_CEILING, 50.0 + 28.0 * sentiment)), 2
         )
+        shift_raw = sensitivity * effective
+        shift = round(max(-cap_value, min(cap_value, shift_raw)), 2) if cap_value else 0.0
+        beat = round(max(BEAT_FLOOR, min(BEAT_CEILING, baseline + shift)), 2)
         citations = _stock_citations(documents, pattern) or [f"snapshot:{symbol}"]
         name = STOCK_LABELS.get(symbol, symbol)
         rows.append(
             {
                 "symbol": symbol,
                 "name": name,
-                "sector": data.get("sector") or signal_wire.SECTORS.get(symbol, ""),
+                "sector": sector,
                 "sentiment": sentiment,
                 "sentiment_label": _sentiment_label(sentiment),
                 "beat_index_pct": beat,
+                "baseline_beat_pct": baseline,
+                "shock_shift_pp": shift,
+                "sector_sensitivity": sensitivity,
+                "alpha_20d": round(alpha, 4),
                 "momentum_20d": round(momentum, 4),
                 "beta": round(beta, 3),
                 "volatility": round(volatility, 4),
                 "citations": citations,
                 "rationale": (
-                    f"{name} prints {momentum * 100:+.1f}% over 20 days with "
-                    f"beta {beta:.2f} and {volatility * 100:.1f}% volatility; "
-                    f"the {direction} policy signal applies a {tilt:+.2f} tilt."
+                    f"{name} prints 20-day alpha {alpha * 100:+.1f}% (momentum "
+                    f"{momentum * 100:+.1f}% less beta {beta:.2f} times index "
+                    f"{index_momentum * 100:+.1f}%) with {volatility * 100:.1f}% "
+                    f"volatility; baseline {baseline:.2f}% plus a "
+                    f"{sensitivity:.2f} sector shift of {shift:+.2f} pp gives "
+                    f"{beat:.2f}% to beat the index."
                 ),
                 "method": (
-                    "deterministic: 6 x 20-day momentum, volatility penalty, "
-                    "policy tilt, clamped to 25-75%"
+                    "deterministic: 20-day alpha/beta baseline, volatility "
+                    "penalty, sector-sensitive tier-clamped shock shift, "
+                    "clamped to 25-75%"
                 ),
             }
         )
@@ -706,7 +745,7 @@ def _top_beat_call(rows: list[dict[str, Any]]) -> str:
     if not rows:
         return ""
     top = max(rows, key=lambda r: float(r.get("beat_index_pct") or 0.0))
-    return f"{top['symbol']}: {float(top['beat_index_pct']):.2f}% to beat index"
+    return f"Top stock call: {top['symbol']} {float(top['beat_index_pct']):.2f}% to beat Nifty"
 
 
 def hinglish_receipt(
@@ -733,8 +772,16 @@ def hinglish_receipt(
     view = {"up": "upar", "down": "neeche", "flat": "flat"}[direction]
     top_call = ""
     if snapshot:
-        top_call = _top_beat_call(per_stock_outlook(documents, snapshot, direction))
-    top_part = f" Top call: {top_call}." if top_call else ""
+        top_call = _top_beat_call(
+            per_stock_outlook(
+                documents,
+                snapshot,
+                direction,
+                cited_adjustment=adjustment,
+                tier=tier,
+            )
+        )
+    top_part = f" {top_call}." if top_call else ""
     return (
         f"{actor} ne {hindi_action}{magnitude}. "
         f"Desk ka 4-hafte view: Nifty {view} jaane ka {probability:g}% chance, "
@@ -1451,7 +1498,12 @@ def _result_payload(
         "verified_claims": decision["claims"],
         "rejected_claims": rejected,
         "per_stock": per_stock_outlook(
-            documents, snapshot, decision["direction"]
+            documents,
+            snapshot,
+            decision["direction"],
+            cited_adjustment=decision["adjustment"],
+            tier=decision["tier"],
+            cap=decision["cap"],
         ),
         "debate": texts,
         "receipt": receipt,
