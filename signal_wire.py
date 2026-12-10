@@ -1076,34 +1076,43 @@ def _is_clean_macro_headline(claim_text: str, signals: list[Signal]) -> bool:
     return False
 
 
+def _plain_shock_exceeds_sanity_bound(signals: list[Signal]) -> bool:
+    """True when a rate shock breaks the plain-headline size bound.
+
+    A shock signal over 100 bps, over 1.0% or over 1.0 pp is not sane
+    for an uncorroborated plain headline. A hold level such as
+    "steady at 6.50%" is not a shock size, so its figure is ignored.
+    Any signal the extractor misreads keeps a fail-closed result.
+    """
+    for signal in signals:
+        if signal.actor not in {"RBI", "SEBI", "BSE", "NSE"}:
+            continue
+        if signal.action not in {"hike", "cut"} or signal.negated:
+            continue
+        if signal.value is None:
+            return True
+        if signal.unit == "BPS" and signal.value > 100.0:
+            return True
+        if signal.unit in {"PCT", "PP"} and signal.value > 1.0:
+            return True
+    return False
+
+
+def _same_actor_action_match(signals: list[Signal], references: list[Signal]) -> bool:
+    """True only for the same actor and same action with an exact size."""
+    return any(_corroborated(signal, references) for signal in signals)
+
+
 def _match_official_text(
     signals: list[Signal], claim_text: str, reference_text: str
 ) -> tuple[bool, str]:
-    """(matched, reason) for a claim against one official or cached text."""
+    """Return a match only for the same actor, action and magnitude."""
     reference_signals = extract_signals(reference_text)
-    if any(_corroborated(signal, reference_signals) for signal in signals):
+    if _same_actor_action_match(signals, reference_signals):
         drift = _number_drift(claim_text, reference_text, signals)
         if drift:
             return False, drift
         return True, "claim matched the source text"
-    if _is_clean_macro_headline(claim_text, signals):
-        magnitude = next(
-            (
-                message
-                for message in (
-                    _mismatch_message(signal, reference_signals)
-                    for signal in signals
-                )
-                if message
-            ),
-            None,
-        )
-        secondary = _macro_secondary_drift(claim_text, reference_text, signals)
-        if secondary:
-            return False, secondary
-        if magnitude:
-            return False, magnitude
-        return True, "clean official macro headline corroborates consistently"
     mismatch = next(
         (
             message
@@ -1221,17 +1230,33 @@ def _contradicting_wire_message(
 def _try_plain_macro(
     result: dict[str, Any], signals: list[Signal], claim_text: str
 ) -> bool:
-    """Admit a clean plain macro headline that nothing contradicts.
+    """Fail closed for a plain headline with no same-action source.
 
-    Runs after the cached and wire matches. Admits only when the claim
-    is clean, at least one live wire signal does not contradict its
-    exact action and magnitude, and no dated figure drifts against the
-    cached extract. Promotion is VERIFIED_CORROBORATED (+/-10 pp).
+    A plain headline promotes only when a live wire entry has the same
+    actor and same action, the shock is inside the size bound, no
+    secondary level is asserted, and no live or dated source
+    contradicts it. Silence is never proof. A live wire entry for a
+    different action, such as cached hike text for a cut claim, does
+    not corroborate the claim.
     """
     if not _is_clean_macro_headline(claim_text, signals):
         return False
+    if _plain_shock_exceeds_sanity_bound(signals):
+        result["reason"] = "unsourced plain headline, not corroborated"
+        result["mismatch"] = result["reason"]
+        return True
     if _has_secondary_rate_level(claim_text, signals):
         return False
+    wire = [Signal(**item) for item in STATE.get("wire_signals", [])]
+    same_action_wire = any(
+        _corroborated(signal, wire)
+        for signal in signals
+        if signal.actor in {"RBI", "SEBI", "BSE", "NSE"}
+        and signal.action in {"hike", "cut", "hold"}
+    )
+    if not same_action_wire:
+        result["reason"] = "unsourced plain headline, not corroborated"
+        return True
     contradiction = _contradicting_wire_message(claim_text, signals)
     if contradiction:
         result["mismatch"] = contradiction
@@ -1248,8 +1273,8 @@ def _try_plain_macro(
         promoted=True,
         live_verified=False,
         reason=(
-            "clean plain macro headline; no live wire signal or dated "
-            "official figure contradicts it"
+            "clean plain macro headline matches live wire same actor "
+            "and same action"
         ),
         mismatch=None,
     )
@@ -1426,8 +1451,9 @@ def corroborate(
          corroborates the actor, action and numbers,
       4. cached official text and the active wire feeds, so a real plain-text
          shock with no URL can still promote,
-      5. a clean plain macro headline that no live wire signal and no dated
-         official figure contradicts, at VERIFIED_CORROBORATED,
+      5. a clean plain macro headline with a live wire entry for the same
+         actor and same action, inside the size bound, at
+         VERIFIED_CORROBORATED; otherwise it fails closed as unsourced,
       6. quarantine at TIER_3_SOCIAL.
     """
     signals = extract_signals(text)

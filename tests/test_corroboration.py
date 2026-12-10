@@ -95,17 +95,39 @@ def test_rate_level_drift_rejected():
 PLAIN_RATE_CUT = "RBI cut the repo rate by 50 bps"
 
 
+def _set_wire(signals):
+    signal_wire.STATE["wire_signals"] = [signal.as_dict() for signal in signals]
+
+
+def _clear_wire():
+    signal_wire.STATE["wire_signals"] = []
+
+
 def test_plain_rate_cut_corroborates_at_tier2_cap():
-    """A plain 50 bps cut corroborates at VERIFIED_CORROBORATED (+/-10 pp)."""
+    """A live same-action cut wire entry corroborates at +/-10 pp."""
     import agora_council
 
-    result = signal_wire.corroborate(PLAIN_RATE_CUT)
-    assert result["promoted"] is True
-    assert result["tier"] == "VERIFIED_CORROBORATED"
-    assert signal_wire.tier_cap_points(result["tier"]) == 10
-    data = client.post(
-        "/api/analyze", json={"text": PLAIN_RATE_CUT, "id": "plain-cut"}
-    ).json()
+    _set_wire(
+        [
+            signal_wire.Signal(
+                "RBI",
+                "cut",
+                50.0,
+                "BPS",
+                "RBI cut the repo rate by 50 bps",
+            )
+        ]
+    )
+    try:
+        result = signal_wire.corroborate(PLAIN_RATE_CUT)
+        assert result["promoted"] is True
+        assert result["tier"] == "VERIFIED_CORROBORATED"
+        assert signal_wire.tier_cap_points(result["tier"]) == 10
+        data = client.post(
+            "/api/analyze", json={"text": PLAIN_RATE_CUT, "id": "plain-cut"}
+        ).json()
+    finally:
+        _clear_wire()
     assert data["quarantined"] is False
     assert data["trust"]["tier"] == "VERIFIED_CORROBORATED"
     drift = round(data["forecast"]["diff_pp"], 2)
@@ -122,14 +144,28 @@ PLAIN_HOLD_650 = "RBI held the repo rate steady at 6.50%"
 
 
 def test_plain_rate_cut_25_bps_corroborates_at_tier2_cap():
-    """A plain 25 bps cut admits at VERIFIED_CORROBORATED inside +/-10 pp."""
-    result = signal_wire.corroborate(PLAIN_RATE_CUT_25)
-    assert result["promoted"] is True
-    assert result["tier"] == "VERIFIED_CORROBORATED"
-    assert signal_wire.tier_cap_points(result["tier"]) == 10
-    data = client.post(
-        "/api/analyze", json={"text": PLAIN_RATE_CUT_25, "id": "plain-cut-25"}
-    ).json()
+    """A live same-action 25 bps cut wire entry admits inside +/-10 pp."""
+    _set_wire(
+        [
+            signal_wire.Signal(
+                "RBI",
+                "cut",
+                25.0,
+                "BPS",
+                "RBI cut the repo rate by 25 bps",
+            )
+        ]
+    )
+    try:
+        result = signal_wire.corroborate(PLAIN_RATE_CUT_25)
+        assert result["promoted"] is True
+        assert result["tier"] == "VERIFIED_CORROBORATED"
+        assert signal_wire.tier_cap_points(result["tier"]) == 10
+        data = client.post(
+            "/api/analyze", json={"text": PLAIN_RATE_CUT_25, "id": "plain-cut-25"}
+        ).json()
+    finally:
+        _clear_wire()
     assert data["quarantined"] is False
     assert data["trust"]["tier"] == "VERIFIED_CORROBORATED"
     assert data["trust"]["promoted"] is True
@@ -140,20 +176,66 @@ def test_plain_rate_cut_25_bps_corroborates_at_tier2_cap():
 
 
 def test_plain_hold_at_650_corroborates_at_tier2_cap():
-    """A plain hold at 6.50% admits at VERIFIED_CORROBORATED inside +/-10 pp."""
-    result = signal_wire.corroborate(PLAIN_HOLD_650)
-    assert result["promoted"] is True
-    assert result["tier"] == "VERIFIED_CORROBORATED"
-    assert signal_wire.tier_cap_points(result["tier"]) == 10
-    data = client.post(
-        "/api/analyze", json={"text": PLAIN_HOLD_650, "id": "plain-hold"}
-    ).json()
+    """A live same-action hold wire entry admits inside +/-10 pp."""
+    _set_wire(
+        [
+            signal_wire.Signal(
+                "RBI",
+                "hold",
+                6.5,
+                "PCT",
+                "RBI held the repo rate steady at 6.50%",
+            )
+        ]
+    )
+    try:
+        result = signal_wire.corroborate(PLAIN_HOLD_650)
+        assert result["promoted"] is True
+        assert result["tier"] == "VERIFIED_CORROBORATED"
+        assert signal_wire.tier_cap_points(result["tier"]) == 10
+        data = client.post(
+            "/api/analyze", json={"text": PLAIN_HOLD_650, "id": "plain-hold"}
+        ).json()
+    finally:
+        _clear_wire()
     assert data["quarantined"] is False
     assert data["trust"]["tier"] == "VERIFIED_CORROBORATED"
     assert data["trust"]["promoted"] is True
     drift = round(data["forecast"]["diff_pp"], 2)
     assert -10.0 <= drift <= 10.0
     assert data["analysis"]["cited_adjustment"] == drift
+
+
+def test_plain_cut_against_cached_hike_fails_closed():
+    """A cut claim does not match the cached hike text."""
+    _clear_wire()
+    result = signal_wire.corroborate("RBI cuts repo rate by 25 bps")
+    assert result["promoted"] is False
+    assert result["tier"] == "TIER_3_SOCIAL"
+    assert result["reason"] == "unsourced plain headline, not corroborated"
+    data = client.post(
+        "/api/analyze", json={"text": "RBI cuts repo rate by 25 bps", "id": "plain-cut-no-source"}
+    ).json()
+    assert data["quarantined"] is True
+    assert data["trust"]["tier"] == "TIER_3_SOCIAL"
+    assert data["trust"]["reason"] == "unsourced plain headline, not corroborated"
+    assert round(data["forecast"]["diff_pp"], 2) == 0.0
+
+
+def test_absurd_500_bps_unsourced_headline_rejected():
+    """A 500 bps shock with no same-action source fails closed."""
+    _clear_wire()
+    result = signal_wire.corroborate("RBI cuts repo rate by 500 bps")
+    assert result["promoted"] is False
+    assert result["tier"] == "TIER_3_SOCIAL"
+    assert result["reason"] == "unsourced plain headline, not corroborated"
+    data = client.post(
+        "/api/analyze", json={"text": "RBI cuts repo rate by 500 bps", "id": "plain-cut-500"}
+    ).json()
+    assert data["quarantined"] is True
+    assert data["trust"]["tier"] == "TIER_3_SOCIAL"
+    assert data["trust"]["reason"] == "unsourced plain headline, not corroborated"
+    assert round(data["forecast"]["diff_pp"], 2) == 0.0
 
 
 def test_plain_text_real_shock_corroborates_without_a_link():
