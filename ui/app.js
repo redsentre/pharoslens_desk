@@ -36,7 +36,7 @@ const STEPS = {
   }
 };
 
-const state = { scenario: "real_rbi_hike", busy: false, drift: [], lastReceipt: "" };
+const state = { scenario: "real_rbi_hike", busy: false, drift: [], lastReceipt: "", weights: {} };
 
 function byId(id) {
   return document.getElementById(id);
@@ -113,8 +113,7 @@ function applyTheme(theme) {
   const button = byId("theme-toggle");
   if (button) {
     button.setAttribute("aria-pressed", light ? "true" : "false");
-    button.setAttribute("aria-label", light ? "Switch to dark theme" : "Switch to light theme");
-    button.textContent = light ? "dark mode" : "light mode";
+    button.setAttribute("aria-label", "Toggle color theme");
   }
 }
 
@@ -186,6 +185,57 @@ function markPreset(name) {
   });
 }
 
+/* Live benchmark basket: mode strip plus the five-stock quote table. */
+function marketTime(value) {
+  if (!value) {
+    return "Pending";
+  }
+  return String(value).replace("T", " ").replace("Z", " UTC");
+}
+
+function percent(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) {
+    return "Pending";
+  }
+  return signed(parsed * 100) + "%";
+}
+
+function renderMarket(market, weights) {
+  const data = market || {};
+  const index = data.index || {};
+  setText("market-mode", data.mode || "Pending");
+  setText("market-source", data.source || "Pending");
+  setText("market-asof", marketTime(data.as_of));
+  setText("market-nifty", Number.isFinite(Number(index.price)) ? "INR " + number(index.price) : "Pending");
+  setText("market-momentum", percent(index.momentum_20d));
+
+  const tickers = data.tickers || {};
+  const held = weights || {};
+  const body = byId("market-body");
+  if (!body) {
+    return;
+  }
+  body.textContent = "";
+  const symbols = Object.keys(tickers).sort();
+  if (!symbols.length) {
+    addRow("market-body", ["Waiting for the first market snapshot.", "", "", "", "", "", ""]);
+    return;
+  }
+  symbols.forEach((symbol) => {
+    const row = tickers[symbol] || {};
+    addRow("market-body", [
+      symbol,
+      row.sector || "Pending",
+      Number.isFinite(Number(row.price)) ? number(row.price) : "Pending",
+      percent(row.momentum_20d),
+      Number.isFinite(Number(row.beta)) ? number(row.beta) : "Pending",
+      percent(row.volatility),
+      Number.isFinite(Number(held[symbol])) ? number(held[symbol]) + "%" : "Pending"
+    ], 2);
+  });
+}
+
 async function loadHealth() {
   try {
     const response = await fetch("/health", { headers: { Accept: "application/json" } });
@@ -195,6 +245,7 @@ async function loadHealth() {
     const feedText = verified.length ? "live" : feed;
     ["tel-nse", "tel-rbi", "tel-sebi"].forEach((id) => setText(id, feedText));
     setText("telemetry-status", "Provider " + data.active_provider + " on " + data.active_model + ". " + feed + ".");
+    renderMarket(data.market, state.weights);
   } catch (error) {
     ["tel-nse", "tel-rbi", "tel-sebi"].forEach((id) => setText(id, "unavailable"));
     setText("telemetry-status", "Status endpoint did not answer. The lab can still run.");
@@ -288,7 +339,9 @@ function render(data) {
   const before = (portfolio.before || {}).weights_pct || {};
   const after = (portfolio.after || {}).weights_pct || {};
   const diff = (portfolio.diff || {}).weights_pct || {};
+  state.weights = after;
   const tickers = (data.market || {}).tickers || {};
+  renderMarket(data.market, after);
   clearBody("weights-body");
   Object.keys(after).sort().forEach((symbol) => {
     addRow("weights-body", [
@@ -459,6 +512,30 @@ function initLab() {
         analyze({ scenario: state.scenario });
       } else {
         runCustom();
+      }
+    });
+  }
+
+  const refreshMarket = byId("refresh-market");
+  if (refreshMarket) {
+    refreshMarket.addEventListener("click", async () => {
+      refreshMarket.disabled = true;
+      setText("run-status", "Pulling fresh yfinance quotes...");
+      try {
+        const response = await fetch("/api/refresh-market", {
+          method: "POST",
+          headers: { Accept: "application/json" }
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.detail || "Refresh failed");
+        }
+        renderMarket(data.market, state.weights);
+        setText("run-status", "Live quotes refreshed.");
+      } catch (error) {
+        setText("run-status", "Could not refresh live quotes: " + error.message);
+      } finally {
+        refreshMarket.disabled = false;
       }
     });
   }

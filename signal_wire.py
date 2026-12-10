@@ -418,7 +418,9 @@ def get_snapshot(force: bool = False) -> dict[str, Any]:
     if not force and STATE["snapshot"] is not None:
         return STATE["snapshot"]
 
-    snapshot = _read_cache()
+    # force=True bypasses the 15-minute disk cache as well, so an explicit
+    # refresh pulls fresh yfinance quotes on demand.
+    snapshot = None if force else _read_cache()
     if snapshot is None:
         fresh = _fetch_yfinance()
         if fresh is not None:

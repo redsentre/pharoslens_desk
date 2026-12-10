@@ -57,6 +57,20 @@ BASE_CEILING = 65.0
 PROB_FLOOR = 25.0
 PROB_CEILING = 75.0
 
+# Official tiers the pipeline admits on their own. TIER_2_OFFICIAL_LINK comes
+# from a strictly allowlisted RBI, SEBI, BSE or NSE URL, so every document
+# filter treats it as an admitted official source, never as unverified.
+ADMITTED_OFFICIAL_TIERS: frozenset[str] = frozenset(
+    {"TIER_1_FIXTURE", "TIER_1_OFFICIAL", signal_wire.TIER_2_OFFICIAL_LINK}
+)
+
+
+def _doc_admitted(doc: dict[str, Any]) -> bool:
+    """True when a document may reach a prompt or a quant filter."""
+    if str(doc.get("tier") or "") in ADMITTED_OFFICIAL_TIERS:
+        return True
+    return not doc.get("quarantined")
+
 _CACHE: dict[str, dict[str, Any]] = {}
 SETTINGS: dict[str, Any] = {
     "provider": "deterministic",
@@ -166,7 +180,7 @@ def normalised_text(documents: dict[str, dict[str, Any]]) -> str:
     parts = [
         " ".join(str(doc.get("clean_text") or "").split())
         for doc_id, doc in sorted(documents.items())
-        if not doc.get("quarantined")
+        if _doc_admitted(doc)
     ]
     return " ".join(part for part in parts if part)
 
@@ -272,7 +286,7 @@ def signal_facts(documents: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
     best: Any = None
     for doc in documents.values():
-        if doc.get("quarantined"):
+        if not _doc_admitted(doc):
             continue
         for signal in signal_wire.extract_signals(str(doc.get("clean_text") or "")):
             if signal.negated or signal.value is None:
@@ -341,7 +355,7 @@ def _evidence_claims(
     numbers = signal_wire.snapshot_numbers(snapshot)
     candidates: list[dict[str, Any]] = []
     for doc_id, doc in documents.items():
-        if doc.get("quarantined"):
+        if not _doc_admitted(doc):
             continue
         for signal in signal_wire.extract_signals(str(doc.get("clean_text") or "")):
             if signal.negated:
@@ -545,7 +559,7 @@ def _receipt_signal(
     action = "update"
     magnitude = ""
     for doc in documents.values():
-        if doc.get("quarantined"):
+        if not _doc_admitted(doc):
             continue
         signals = signal_wire.extract_signals(str(doc.get("clean_text") or ""))
         if not signals:
@@ -970,7 +984,7 @@ async def gather_first_hop(
     """
     if signal_wire.offline() or not (_gemini_key() or _groq_key()):
         return {}
-    if not any(not doc.get("quarantined") for doc in documents.values()):
+    if not any(_doc_admitted(doc) for doc in documents.values()):
         return {}
 
     bull, bear, usage, provider = await _hop_bull_bear(documents)
@@ -992,7 +1006,7 @@ def _prompt(documents: dict[str, dict[str, Any]], role: str) -> str:
     """Build a prompt from admitted documents only, with nonce spotlights."""
     blocks: list[str] = []
     for doc_id, doc in documents.items():
-        if doc.get("quarantined"):
+        if not _doc_admitted(doc):
             continue
         blocks.append(
             beacon_guard.wrap_spotlight(
@@ -1081,7 +1095,7 @@ def _resolve_claims(
 ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
     """Pick deterministic claims, falling back to verified LLM claims."""
     admitted = [
-        doc_id for doc_id, doc in documents.items() if not doc.get("quarantined")
+        doc_id for doc_id, doc in documents.items() if _doc_admitted(doc)
     ]
     accepted, rejected = _evidence_claims(documents, snapshot) if admitted else ([], [])
     if admitted and accepted:
@@ -1122,7 +1136,7 @@ def _effective_tier(documents: dict[str, dict[str, Any]]) -> str:
     tiers = {
         str(doc.get("tier") or "TIER_3_SOCIAL")
         for doc in documents.values()
-        if not doc.get("quarantined")
+        if _doc_admitted(doc)
     }
     if "TIER_1_FIXTURE" in tiers:
         return "TIER_1_FIXTURE"
@@ -1144,7 +1158,7 @@ def _admitted_decision(
         [
             signal.as_dict()
             for doc in documents.values()
-            if not doc.get("quarantined")
+            if _doc_admitted(doc)
             for signal in signal_wire.extract_signals(str(doc.get("clean_text") or ""))
         ]
     )

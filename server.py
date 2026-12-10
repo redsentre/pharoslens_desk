@@ -6,6 +6,7 @@ Endpoints:
   GET  /health          provider, feed, market and capability report
   POST /api/audit-item  guard + verify one pasted item
   POST /api/analyze     full pipeline: guard -> tier -> council -> risk -> charts
+  POST /api/refresh-market  force a fresh yfinance benchmark snapshot
   POST /api/tts         Hinglish voice, Gnani audio or browser fallback
 
 The app is a single container that runs on Google Cloud Run:
@@ -346,12 +347,7 @@ async def health() -> dict[str, Any]:
             "unavailable": list(STATE["feeds_dead"]),
         },
         "data_mode": STATE["data_mode"],
-        "market": {
-            "as_of": snapshot.get("as_of"),
-            "mode": snapshot.get("data_mode"),
-            "source": snapshot.get("source"),
-            "tickers": sorted((snapshot.get("tickers") or {}).keys()),
-        },
+        "market": _market_block(snapshot),
         "accepted_settings": _accepted_settings(),
         "council": {
             "cache_entries": agora_council.cache_size(),
@@ -364,6 +360,21 @@ async def health() -> dict[str, Any]:
         "disclaimer": DISCLAIMER,
         "capabilities": _capabilities(snapshot),
     }
+
+
+@app.post("/api/refresh-market")
+async def refresh_market() -> dict[str, Any]:
+    """Force a fresh yfinance snapshot and return the updated market block."""
+    try:
+        snapshot = await asyncio.wait_for(
+            asyncio.to_thread(signal_wire.get_snapshot, True), timeout=30
+        )
+    except Exception as exc:
+        logger.warning("market refresh failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="live market refresh failed")
+    STATE["snapshot"] = snapshot
+    STATE["data_mode"] = snapshot.get("data_mode", STATE["data_mode"])
+    return {"market": _market_block(snapshot), "data_mode": STATE["data_mode"]}
 
 
 def _audit_payload(

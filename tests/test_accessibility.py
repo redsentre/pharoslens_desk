@@ -149,10 +149,15 @@ def test_dark_and_light_tokens():
     assert 'data-theme="dark"' in _html()
 
 
-def test_theme_toggle_is_keyboard_operable():
+def test_theme_toggle_is_a_keyboard_operable_icon_button():
     text = _html()
     assert 'id="theme-toggle"' in text
     assert 'aria-pressed="false"' in text
+    assert 'aria-label="Toggle color theme"' in text
+    assert "light mode" not in text and "dark mode" not in text
+    assert 'class="theme-icon theme-sun"' in text
+    assert 'class="theme-icon theme-moon"' in text
+    assert 'stroke="currentColor"' in text and 'fill="none"' in text
     assert "theme-toggle" in _js()
     assert "addEventListener" in _js()
 
