@@ -13,6 +13,3 @@ cache/*
 
 # Local audit archive, never pushed
 pharoslens_audit.zip
-
-# Freebuff internal workspace files
-.freebuff/

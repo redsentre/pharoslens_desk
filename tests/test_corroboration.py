@@ -117,6 +117,45 @@ def test_plain_rate_cut_corroborates_at_tier2_cap():
     assert agora_council.CACHE_MAX == 256
 
 
+PLAIN_RATE_CUT_25 = "RBI cut the repo rate by 25 bps"
+PLAIN_HOLD_650 = "RBI held the repo rate steady at 6.50%"
+
+
+def test_plain_rate_cut_25_bps_corroborates_at_tier2_cap():
+    """A plain 25 bps cut admits at VERIFIED_CORROBORATED inside +/-10 pp."""
+    result = signal_wire.corroborate(PLAIN_RATE_CUT_25)
+    assert result["promoted"] is True
+    assert result["tier"] == "VERIFIED_CORROBORATED"
+    assert signal_wire.tier_cap_points(result["tier"]) == 10
+    data = client.post(
+        "/api/analyze", json={"text": PLAIN_RATE_CUT_25, "id": "plain-cut-25"}
+    ).json()
+    assert data["quarantined"] is False
+    assert data["trust"]["tier"] == "VERIFIED_CORROBORATED"
+    assert data["trust"]["promoted"] is True
+    drift = round(data["forecast"]["diff_pp"], 2)
+    assert drift != 0.0
+    assert -10.0 <= drift <= 10.0
+    assert data["analysis"]["cited_adjustment"] == drift
+
+
+def test_plain_hold_at_650_corroborates_at_tier2_cap():
+    """A plain hold at 6.50% admits at VERIFIED_CORROBORATED inside +/-10 pp."""
+    result = signal_wire.corroborate(PLAIN_HOLD_650)
+    assert result["promoted"] is True
+    assert result["tier"] == "VERIFIED_CORROBORATED"
+    assert signal_wire.tier_cap_points(result["tier"]) == 10
+    data = client.post(
+        "/api/analyze", json={"text": PLAIN_HOLD_650, "id": "plain-hold"}
+    ).json()
+    assert data["quarantined"] is False
+    assert data["trust"]["tier"] == "VERIFIED_CORROBORATED"
+    assert data["trust"]["promoted"] is True
+    drift = round(data["forecast"]["diff_pp"], 2)
+    assert -10.0 <= drift <= 10.0
+    assert data["analysis"]["cited_adjustment"] == drift
+
+
 def test_plain_text_real_shock_corroborates_without_a_link():
     """A real plain-text headline promotes against cached official text."""
     result = signal_wire.corroborate(REAL_PLAIN_HIKE)
