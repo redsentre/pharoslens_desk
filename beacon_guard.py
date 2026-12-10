@@ -5,8 +5,9 @@ Every text that may reach an LLM passes through this module first. It:
   2. Replaces zero-width joiners with a space and strips invisible Unicode,
      BiDi controls, tag characters and variation selectors.
   3. NFKC-normalizes the text.
-  4. Detects instruction-override patterns with an explicit regex list,
-     including paraphrased and Hinglish overrides.
+      4. Detects instruction-override patterns with an explicit regex list,
+     including paraphrased and Hinglish overrides. It also checks the
+     decoded path, query and fragment of each URL in the text.
   5. Escapes any <doc_ / </doc_ sequence in the text, so untrusted text
      cannot close the spotlight tag early.
   6. Wraps clean text in per-request random nonce delimiters.
@@ -24,6 +25,7 @@ import hashlib
 import re
 import secrets
 import unicodedata
+from urllib.parse import unquote_plus, urlparse
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -178,9 +180,39 @@ def normalize(text: str) -> str:
     return unicodedata.normalize("NFKC", visible)
 
 
+def decoded_url_text(text: str) -> str:
+    """Return URL path, query and fragment text after URL decoding.
+
+    Every https URL in the text is found. Its path, query and fragment
+    are decoded with :func:`urllib.parse.unquote_plus`. The decoded
+    parts are joined with spaces. This turns ``ignore+all`` and
+    ``ignore%20all`` into words the injection patterns can match.
+    """
+    parts: list[str] = []
+    for match in re.finditer(r"https://[^\s<>\"']+", text or ""):
+        candidate = match.group(0).rstrip(").,;:")
+        parsed = urlparse(candidate)
+        for part in (parsed.path, parsed.query, parsed.fragment):
+            if part:
+                parts.append(unquote_plus(part))
+    return " ".join(parts)
+
+
 def detect_injection(text: str) -> list[str]:
-    """Return the sorted labels of every instruction-override pattern found."""
-    return sorted({label for label, pattern in _INJECTION_PATTERNS if pattern.search(text)})
+    """Return the sorted labels of every instruction-override pattern found.
+
+    The patterns run on the text itself. They also run on the decoded
+    path, query and fragment of every URL in the text. An allowed host
+    with a hidden instruction in its query string is still flagged.
+    """
+    targets = [text or "", decoded_url_text(text or "")]
+    return sorted(
+        {
+            label
+            for label, pattern in _INJECTION_PATTERNS
+            if any(pattern.search(target) for target in targets)
+        }
+    )
 
 
 def make_nonce(nbytes: int = 8) -> str:

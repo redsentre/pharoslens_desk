@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urlparse
+from urllib.parse import unquote_plus, urlparse
 
 import httpx
 
@@ -507,6 +507,46 @@ def find_official_url(text: str) -> str | None:
     return None
 
 
+def _decoded_url_parts(url: str) -> str:
+    """URL-decode the path, query and fragment of one URL.
+
+    Uses :func:`urllib.parse.unquote_plus`, so ``+`` and ``%20`` both
+    become spaces. The parts are joined with spaces for the guard patterns.
+    """
+    parsed = urlparse(url or "")
+    parts = [
+        unquote_plus(part)
+        for part in (parsed.path, parsed.query, parsed.fragment)
+        if part
+    ]
+    return " ".join(parts)
+
+
+def _url_injection_flags(text: str, url: str | None = None) -> list[str]:
+    """Guard flags from decoded URL parts, plus the given URL if set.
+
+    Every extracted URL is decoded. The decoded path, query and
+    fragment run through the guard patterns. The surrounding text is
+    also checked by the normal manipulation check. A hit here fails
+    closed before any source trust is considered.
+    """
+    import beacon_guard
+
+    urls: list[str] = []
+    if url:
+        urls.append(url)
+    for match in re.finditer(r"https://[^\s<>\"']+", text or ""):
+        candidate = match.group(0).rstrip(").,;:")
+        if candidate not in urls:
+            urls.append(candidate)
+    flags: set[str] = set()
+    for candidate in urls:
+        decoded = _decoded_url_parts(candidate)
+        if decoded:
+            flags.update(beacon_guard.detect_injection(decoded))
+    return sorted(flags)
+
+
 def _resolved_addresses(host: str) -> list[str]:
     """Every IPv4 and IPv6 address the host resolves to, sorted."""
     try:
@@ -899,13 +939,22 @@ def _mismatch_message(signal: Signal, references: list[Signal]) -> str | None:
 
 
 def _manipulation_flags(text: str) -> list[str]:
-    """Guard flags for a claim. Runs before any source or host trust."""
+    """Guard flags for a claim. Runs before any source or host trust.
+
+    The full text runs through the guard. Each extracted URL also runs
+    with its path, query and fragment decoded. So a hidden instruction
+    in an official URL query string is flagged here, before admission.
+    """
     import beacon_guard
 
     guard = beacon_guard.guard_item("claim-probe", text)
+    flags: list[str] = []
     if guard.quarantined or guard.injection_flags:
-        return list(guard.injection_flags) or ["quarantined_by_guard"]
-    return []
+        flags.extend(list(guard.injection_flags) or ["quarantined_by_guard"])
+    for flag in _url_injection_flags(text):
+        if flag not in flags:
+            flags.append(flag)
+    return flags
 
 
 def cached_official_texts() -> list[tuple[str, str]]:
@@ -1329,8 +1378,19 @@ def _official_link_result(
     """Trust decision for a claim that carries an allowlisted URL.
 
     The host alone is never enough. The page is fetched and must carry the
-    claim's actor, action and numbers. Any failure fails closed.
+    claim's actor, action and numbers. Any failure fails closed. A hidden
+    instruction in the decoded URL path, query or fragment also fails
+    closed, before any fetch or cached match is trusted.
     """
+    url_flags = _url_injection_flags(claim_text, url)
+    if url_flags:
+        result["mismatch"] = ", ".join(url_flags)
+        result["reason"] = (
+            "manipulation check failed in decoded official URL before "
+            f"any source check: {', '.join(url_flags)}"
+        )
+        result["manipulation_flags"] = url_flags
+        return result
     if not strict_official_url(url):
         result["reason"] = "official URL host is not an exact allowlisted host"
         return result
